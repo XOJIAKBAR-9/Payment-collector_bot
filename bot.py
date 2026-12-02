@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -64,7 +65,10 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
     @router.callback_query(F.data.startswith("dept:"))
     async def choose_dept(call: CallbackQuery, state: FSMContext) -> None:
         dept = call.data.split(":", 1)[1]
-        await call.answer()
+        try:
+            await call.answer()
+        except TelegramBadRequest:  # a button tapped while the bot was offline is "too old" to acknowledge
+            pass
         if dept not in DEPARTMENTS:
             return
         await state.set_state(Flow.waiting_file)
@@ -75,6 +79,7 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
                      "• Supplier Uz: pick the supplier from the dropdown\n"
                      "• Sum: the amount\n"
                      "• for What: Zakup, Qarz or Avans\n"
+                     "• Perechesleniya: choose it if this is paid by bank transfer\n"
                      "• Berilishi kerak bo'lgan sana: the date it must be paid"))
 
     @router.message(private, F.document)

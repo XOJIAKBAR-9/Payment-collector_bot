@@ -14,13 +14,15 @@ from openpyxl.worksheet.datavalidation import DataValidation
 from suppliers import SupplierBook
 
 # Headers use the same words as the finance sheet.
-FORM_HEADERS = ["Supplier Uz", "Sum", "for What", "Berilishi kerak bo'lgan sana"]
+FORM_HEADERS = ["Supplier Uz", "Sum", "for What", "Perechesleniya", "Berilishi kerak bo'lgan sana"]
 PURPOSES = ["Zakup", "Qarz", "Avans"]
+PERECHESLENIYA = "Perechesleniya"  # bank transfer: yellow cell, and the department gets "-Pr" in KM
 FORM_ROWS = 200
 
 SUPPLIER_KEYS = ("supplier", "поставщик", "postavshik", "ta'minotchi", "yetkazib beruvchi")
 AMOUNT_KEYS = ("sum", "amount", "сумм", "summa", "miqdor")
 PURPOSE_KEYS = ("for what", "назначение", "maqsad", "purpose")
+TRANSFER_KEYS = ("perechesl", "перечисл", "o'tkazma")
 DATE_KEYS = ("berilishi", "sana", "due", "срок", "дата")
 MAX_ERRORS = 10
 
@@ -30,7 +32,8 @@ class Row:
     supplier: str  # official name from the supplier list
     codes: list[str]  # one code normally; several when the list has the same name twice
     amount: float
-    purpose: str
+    purpose: str  # for What: Zakup / Qarz / Avans
+    transfer: str  # column G: PERECHESLENIYA, or whatever else was typed
     due: str
 
 
@@ -60,6 +63,11 @@ def parse_amount(value) -> float | None:
         return None
 
 
+def is_transfer(text: str) -> bool:
+    t = text.strip().lower()
+    return bool(t) and any(k in t for k in TRANSFER_KEYS)
+
+
 def format_due(value) -> str:
     """Dates are written like the finance sheet writes them: '21-June'."""
     if isinstance(value, (dt.datetime, dt.date)):
@@ -75,7 +83,7 @@ def build_template(names: list[str]) -> bytes:
     ws.append(FORM_HEADERS)
     for cell in ws[1]:
         cell.font = Font(bold=True)
-    for col, width in zip("ABCD", (60, 18, 14, 30)):
+    for col, width in zip("ABCDE", (60, 18, 14, 18, 30)):
         ws.column_dimensions[col].width = width
     ws.freeze_panes = "A2"
 
@@ -91,10 +99,13 @@ def build_template(names: list[str]) -> bytes:
     dv_supplier.showInputMessage = True
     dv_purpose = DataValidation(type="list", formula1='"' + ",".join(PURPOSES) + '"',
                                 allow_blank=True, showErrorMessage=False)
-    ws.add_data_validation(dv_supplier)
-    ws.add_data_validation(dv_purpose)
+    dv_transfer = DataValidation(type="list", formula1=f'"{PERECHESLENIYA}"',
+                                 allow_blank=True, showErrorMessage=False)
+    for dv in (dv_supplier, dv_purpose, dv_transfer):
+        ws.add_data_validation(dv)
     dv_supplier.add(f"A2:A{last}")
     dv_purpose.add(f"C2:C{last}")
+    dv_transfer.add(f"D2:D{last}")
     for r in range(2, last + 1):
         ws[f"B{r}"].number_format = "#,##0"
     buf = io.BytesIO()
@@ -114,7 +125,8 @@ def _find_columns(rows: list[tuple]) -> tuple[int, dict[str, int | None]] | None
 
         s, a = find(SUPPLIER_KEYS), find(AMOUNT_KEYS)
         if s is not None and a is not None and s != a:
-            return i, {"supplier": s, "amount": a, "purpose": find(PURPOSE_KEYS), "due": find(DATE_KEYS)}
+            return i, {"supplier": s, "amount": a, "purpose": find(PURPOSE_KEYS),
+                       "transfer": find(TRANSFER_KEYS), "due": find(DATE_KEYS)}
     return None
 
 
@@ -163,9 +175,13 @@ def parse_submission(path: Path, book: SupplierBook) -> Result:
         if len(m.codes) > 1:
             out.warnings.append(f"{m.name} has {len(m.codes)} codes in the supplier list "
                                 f"({', '.join(m.codes)}); all were written, the payment manager will pick one.")
-        purpose = cell(r, "purpose")
-        out.rows.append(Row(m.name, m.codes, round(amount, 2),
-                            str(purpose).strip() if purpose is not None else "",
+        purpose = str(cell(r, "purpose")).strip() if cell(r, "purpose") is not None else ""
+        transfer = str(cell(r, "transfer")).strip() if cell(r, "transfer") is not None else ""
+        if is_transfer(purpose):  # "Perechesleniya" typed under "for What" is still a transfer
+            purpose, transfer = "", PERECHESLENIYA
+        elif is_transfer(transfer):
+            transfer = PERECHESLENIYA
+        out.rows.append(Row(m.name, m.codes, round(amount, 2), purpose, transfer,
                             format_due(cell(r, "due"))))
     if len(out.errors) > MAX_ERRORS:
         more = len(out.errors) - MAX_ERRORS

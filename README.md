@@ -11,6 +11,7 @@ Limits are agreed verbally between the payment manager and the category managers
    - **Supplier Uz**: pick the supplier from the dropdown (names only; managers never see codes)
    - **Sum**: the amount in sum
    - **for What**: Zakup, Qarz or Avans
+   - **Perechesleniya**: choose it if the payment is a bank transfer (leave empty otherwise)
    - **Berilishi kerak bo'lgan sana**: the date it must be paid
 3. Send the file back. The bot looks up each supplier's **Код контрагента** and writes the rows to the department's tab. Payment managers get a Telegram message with the department and total.
 
@@ -27,7 +28,9 @@ One tab per department, with the same columns as the old "Uzb" tab:
 | | Day | Код контрагента | Supplier Uz | Sum | for What | | KM | Berilishi kerak bo'lgan sana | | Priority | |
 
 - Row 1 holds the total of Sum (`E1`), row 2 the headers, data starts on row 3.
-- Filled by the bot: Day (`2-December`), the code, the official supplier name, Sum, for What, KM (the department), the due date. Columns G, J, K (Priority) are left empty for the payment manager.
+- Filled by the bot: Day (`2-December`), the code, the official supplier name, Sum, for What, column G, KM (the department), the due date. Columns J and K (Priority) are left empty for the payment manager.
+- **Perechesleniya:** column G says `Perechesleniya` and the department in KM gets `-Pr`, e.g. `Footwear-Pr`.
+- **Colors, copied from the old sheet** (as conditional formatting, so they also apply when someone types the value later): for What = `Zakup` is blue `#0000FF` with white text, `Оплачено` is green `#8ED873`; column G = `Perechesleniya` is yellow `#FFFF00`.
 - Two hidden columns (M, N) hold the date key the bot needs to replace a day's rows, and who submitted.
 - A **Summary** tab shows one row per department per day: total, number of suppliers and time.
 

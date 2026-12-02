@@ -13,7 +13,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from config import DEPARTMENTS, dept_title
-from excel_io import Row
+from excel_io import PERECHESLENIYA, Row
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SUMMARY = "Summary"
@@ -25,6 +25,33 @@ HEADER = ["", "Day", "Код контрагента", "Supplier Uz", "Sum", "for
           "Berilishi kerak bo'lgan sana", "", "Priority", "", "Bot: date", "Bot: submitted by"]
 SUMMARY_HEADER = ["Date", "Department", "Total (sum)", "Suppliers", "Submitted at"]
 DATE_KEY_COL = 13  # M
+
+# Cell colors copied from the finance sheet: (column index, text, background, text color).
+# They are conditional formatting rules, so a cell the payment manager edits later recolors too.
+COLOR_RULES = [
+    (5, "Zakup", "0000FF", "FFFFFF"),           # for What = Zakup: blue, white text
+    (5, "Оплачено", "8ED873", None),            # for What = Оплачено (paid): green
+    (6, PERECHESLENIYA, "FFFF00", None),        # Perechesleniya: yellow
+]
+
+
+def _rgb(hex_color: str) -> dict:
+    return {"red": int(hex_color[0:2], 16) / 255, "green": int(hex_color[2:4], 16) / 255,
+            "blue": int(hex_color[4:6], 16) / 255}
+
+
+def color_rule_requests(sheet_id: int) -> list[dict]:
+    requests = []
+    for i, (col, text, bg, fg) in enumerate(COLOR_RULES):
+        fmt = {"backgroundColor": _rgb(bg)}
+        if fg:
+            fmt["textFormat"] = {"foregroundColor": _rgb(fg)}
+        requests.append({"addConditionalFormatRule": {"index": i, "rule": {
+            "ranges": [{"sheetId": sheet_id, "startRowIndex": 2, "startColumnIndex": col,
+                        "endColumnIndex": col + 1}],
+            "booleanRule": {"condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": text}]},
+                            "format": fmt}}}})
+    return requests
 
 
 def contiguous_groups(rows: list[int]) -> list[tuple[int, int]]:
@@ -46,7 +73,8 @@ def day_label(now: datetime) -> str:
 def make_rows(dept: str, rows: list[Row], now: datetime, who: str) -> list[list]:
     iso, label = now.date().isoformat(), day_label(now)
     stamp = f"{who}, {now:%Y-%m-%d %H:%M}"
-    return [["", label, " / ".join(r.codes), r.supplier, r.amount, r.purpose, "", dept_title(dept),
+    return [["", label, " / ".join(r.codes), r.supplier, r.amount, r.purpose, r.transfer,
+             dept_title(dept) + ("-Pr" if r.transfer == PERECHESLENIYA else ""),
              r.due, "", "", "", iso, stamp] for r in rows]
 
 
@@ -63,6 +91,7 @@ class PaymentSheet:
         self._client = gspread.authorize(creds)
         self._spreadsheet_id = spreadsheet_id
         self._lock = threading.Lock()
+        self._colored: set[int] = set()  # tabs already checked for color rules
 
     # ---- tabs ----
     def _init_dept_layout(self, ws) -> None:
@@ -82,7 +111,22 @@ class PaymentSheet:
                 return w
         return None
 
+    def _ensure_colors(self, sp, ws) -> None:
+        if ws.id in self._colored:
+            return
+        meta = sp.fetch_sheet_metadata(
+            params={"fields": "sheets(properties.sheetId,conditionalFormats)"})
+        tab = next(s for s in meta["sheets"] if s["properties"]["sheetId"] == ws.id)
+        if not tab.get("conditionalFormats"):
+            sp.batch_update({"requests": color_rule_requests(ws.id)})
+        self._colored.add(ws.id)
+
     def _dept_tab(self, sp, dept: str):
+        ws = self._dept_tab_layout(sp, dept)
+        self._ensure_colors(sp, ws)
+        return ws
+
+    def _dept_tab_layout(self, sp, dept: str):
         title = dept_title(dept)
         ws = self._find(sp, title)
         if ws is None:
@@ -106,7 +150,7 @@ class PaymentSheet:
             n += 1
             new_title = f"{title} (old {n})"
         ws.update_title(new_title)
-        return self._dept_tab(sp, dept)
+        return self._dept_tab_layout(sp, dept)
 
     def _summary_tab(self, sp):
         ws = self._find(sp, SUMMARY)
