@@ -1,20 +1,44 @@
+import datetime as dt
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import pytest
 
-from openpyxl import Workbook
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from openpyxl import Workbook, load_workbook
 
 from db import Database
-from excel_io import build_template, parse_amount, parse_submission
-from sheets import contiguous_groups
+from excel_io import build_template, parse_amount, parse_submission, Row
+from sheets import contiguous_groups, day_label, make_rows
+from suppliers import SupplierBook, normalize
+
+SUPPLIERS = [
+    ("A00-00001", "А.САХИЙ ЯНГИ G-83 ГУЛМУРОД ТАШКЕНТ"),
+    ("A00-00002", "А.САХИЙ ЯНГИ G-38 ЖАВОХИР ТАШКЕНТ"),
+    ("A00-00003", "Aqida kids P-11"),
+    ("A00-00004", "Zukko Kitobxon"),
+    ("C-0002766", "zukko kitobxon"),  # same name, second code
+]
 
 
-def save(tmp_path, rows, header=("Supplier", "Amount (USD)", "Comment")):
+@pytest.fixture
+def book(tmp_path):
     wb = Workbook()
     ws = wb.active
-    if header:
-        ws.append(list(header))
+    ws.append(["Код контрагента", "Наименование контрагента"])
+    for r in SUPPLIERS:
+        ws.append(list(r))
+    p = tmp_path / "suppliers.xlsx"
+    wb.save(p)
+    return SupplierBook(p)
+
+
+def form(tmp_path, rows, header=("Supplier Uz", "Sum", "for What", "Berilishi kerak bo'lgan sana")):
+    wb = Workbook()
+    ws = wb.active
+    ws.append(list(header))
     for r in rows:
         ws.append(list(r))
     p = tmp_path / "f.xlsx"
@@ -24,53 +48,126 @@ def save(tmp_path, rows, header=("Supplier", "Amount (USD)", "Comment")):
 
 def test_parse_amount():
     assert parse_amount(1200) == 1200.0
-    assert parse_amount("1 200,50") == 1200.5
-    assert parse_amount("$1,200.50") == 1200.5
+    assert parse_amount("1 200 000,50") == 1200000.5
+    assert parse_amount("1,200,000.50") == 1200000.5
     assert parse_amount("abc") is None
     assert parse_amount(None) is None
     assert parse_amount(True) is None
 
 
-def test_parse_submission_ok(tmp_path):
-    p = save(tmp_path, [("Acme", 1000, "urgent"), (None, None, None), ("Beta", "250,5", None)])
-    rows, errors = parse_submission(p)
-    assert errors == []
-    assert [(r.supplier, r.amount, r.comment) for r in rows] == [("Acme", 1000.0, "urgent"), ("Beta", 250.5, "")]
+def test_normalize_ignores_case_and_punctuation():
+    assert normalize("A.SAXIY  G-83") == normalize("a saxiy g83")
 
 
-def test_parse_submission_errors(tmp_path):
-    p = save(tmp_path, [("Acme", "lots", ""), ("", 50, ""), ("Neg", -5, "")])
-    rows, errors = parse_submission(p)
-    assert rows == []
-    assert len(errors) == 3 and "Row 2" in errors[0]
+def test_lookup_exact_ignoring_case_and_punctuation(book):
+    m = book.lookup("aqida KIDS p-11")
+    assert m.name == "Aqida kids P-11" and m.codes == ["A00-00003"]
 
 
-def test_parse_submission_russian_header_and_missing_header(tmp_path):
-    rows, errors = parse_submission(save(tmp_path, [("ООО Ромашка", 300)], header=("Поставщик", "Сумма")))
-    assert errors == [] and rows[0].amount == 300.0
-    _, errors = parse_submission(save(tmp_path, [("x", 1)], header=("foo", "bar")))
-    assert errors and "Header" in errors[0]
+def test_lookup_never_guesses_a_similar_name(book):
+    # G-38 and G-83 differ by two digits: they must not be confused, only suggested.
+    m = book.lookup("А.САХИЙ ЯНГИ G-48 ГУЛМУРОД ТАШКЕНТ")
+    assert m.name is None and m.codes == []
+    assert "А.САХИЙ ЯНГИ G-83 ГУЛМУРОД ТАШКЕНТ" in m.suggestions
 
 
-def test_template_roundtrip(tmp_path):
+def test_lookup_same_name_two_codes(book):
+    m = book.lookup("ZUKKO KITOBXON")
+    assert sorted(m.codes) == ["A00-00004", "C-0002766"]
+
+
+def test_book_reloads_when_file_changes(book, tmp_path):
+    assert book.lookup("New Supplier").name is None
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["Код контрагента", "Наименование контрагента"])
+    ws.append(["A00-09999", "New Supplier"])
+    wb.save(book._path)
+    import os
+    os.utime(book._path, (book._mtime + 10, book._mtime + 10))
+    assert book.lookup("new supplier").codes == ["A00-09999"]
+
+
+def test_parse_submission_ok(tmp_path, book):
+    p = form(tmp_path, [
+        ("aqida kids p-11", 30000000, "Zakup", dt.datetime(2026, 12, 21)),
+        (None, None, None, None),
+        ("А.САХИЙ ЯНГИ G-83 ГУЛМУРОД ТАШКЕНТ", "25 000 000,5", None, "5-December"),
+    ])
+    res = parse_submission(p, book)
+    assert res.errors == [] and res.warnings == []
+    assert [(r.supplier, r.codes, r.amount, r.purpose, r.due) for r in res.rows] == [
+        ("Aqida kids P-11", ["A00-00003"], 30000000.0, "Zakup", "21-December"),
+        ("А.САХИЙ ЯНГИ G-83 ГУЛМУРОД ТАШКЕНТ", ["A00-00001"], 25000000.5, "", "5-December"),
+    ]
+
+
+def test_parse_submission_errors(tmp_path, book):
+    p = form(tmp_path, [("Aqida kids P-11", "lots", ""), ("", 50, ""), ("Aqida kids P-11", -5, ""),
+                        ("Aqida kidz P-11", 100, "")])
+    res = parse_submission(p, book)
+    assert res.rows == []
+    assert len(res.errors) == 4
+    assert "Row 2" in res.errors[0]
+    assert "not in the supplier list" in res.errors[3] and "Aqida kids P-11" in res.errors[3]
+
+
+def test_parse_submission_warns_about_two_codes(tmp_path, book):
+    res = parse_submission(form(tmp_path, [("Zukko Kitobxon", 10, "Qarz", "")]), book)
+    assert res.errors == []
+    assert len(res.rows[0].codes) == 2 and "2 codes" in res.warnings[0]
+
+
+def test_missing_header(tmp_path, book):
+    res = parse_submission(form(tmp_path, [("x", 1)], header=("foo", "bar")), book)
+    assert res.errors and "Header" in res.errors[0]
+
+
+def test_template_has_dropdown_without_codes(tmp_path, book):
     p = tmp_path / "t.xlsx"
-    p.write_bytes(build_template())
-    assert parse_submission(p) == ([], [])
+    p.write_bytes(build_template(book.names()))
+    wb = load_workbook(p)
+    form_ws, list_ws = wb["Payment request"], wb["Suppliers"]
+    assert list_ws.sheet_state == "hidden"
+    assert [c.value for c in form_ws[1]] == ["Supplier Uz", "Sum", "for What", "Berilishi kerak bo'lgan sana"]
+    assert len(form_ws.data_validations.dataValidation) == 2
+    everything = [c.value for ws in wb for row in ws.iter_rows() for c in row if c.value]
+    assert not any("A00-" in str(v) or "C-000" in str(v) for v in everything)  # managers never see codes
+    res = parse_submission(p, book)  # an empty form parses to nothing, without errors
+    assert res.rows == [] and res.errors == []
 
 
-def test_db_limits_and_managers(tmp_path):
+def test_make_rows_matches_old_sheet_columns():
+    now = dt.datetime(2026, 12, 2, 14, 5)
+    rows = make_rows("newborn", [Row("Aqida kids P-11", ["A00-00003"], 5000000.0, "Zakup", "5-December")],
+                     now, "Ann")
+    r = rows[0]
+    assert day_label(now) == "2-December"
+    # A..L as in the old sheet, then the hidden bot columns M, N
+    assert r[:12] == ["", "2-December", "A00-00003", "Aqida kids P-11", 5000000.0, "Zakup", "",
+                      "NewBorn", "5-December", "", "", ""]
+    assert r[12] == "2026-12-02" and "Ann" in r[13] and len(r) == 14
+
+
+def test_db_submissions(tmp_path):
     db = Database(tmp_path / "x.db")
-    db.add_manager(1, "boys", "Ann")
-    assert db.department_of(1) == "boys" and db.managers_of("boys") == [1]
-    db.set_limit("2026-12-02", "boys", 10000)
-    db.set_limit("2026-12-02", "boys", 9000)
-    assert db.get_limit("2026-12-02", "boys") == 9000
-    assert db.get_limit("2026-12-03", "boys") is None
+    assert db.get_submission("2026-12-02", "boys") is None
     db.save_submission("2026-12-02", "boys", 500, 1, "t", 2)
-    assert db.get_submission("2026-12-02", "boys") == (500, 2, "t")
-    assert db.remove_manager(1) and db.department_of(1) is None
+    db.save_submission("2026-12-02", "boys", 700, 1, "t2", 3)
+    assert db.get_submission("2026-12-02", "boys") == (700, 3, "t2")
+    assert db.get_submission("2026-12-03", "boys") is None
 
 
 def test_contiguous_groups():
     assert contiguous_groups([9, 3, 4, 5]) == [(3, 5), (9, 9)]
     assert contiguous_groups([]) == []
+
+
+@pytest.mark.skipif(not (ROOT / "suppliers.xlsx").exists(), reason="real supplier list not present")
+def test_every_real_supplier_name_finds_its_own_code():
+    real = SupplierBook(ROOT / "suppliers.xlsx")
+    names = real.names()
+    assert len(names) > 500
+    for n in names:
+        m = real.lookup(n)
+        assert m.name == n and m.codes

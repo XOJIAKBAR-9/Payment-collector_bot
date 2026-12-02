@@ -1,4 +1,9 @@
-"""Publish payment requests to Google Sheets: one tab per department plus a Summary tab."""
+"""Publish payment requests to Google Sheets.
+
+Each department tab has the same columns as the finance team's old "Uzb" tab:
+row 1 = totals, row 2 = headers, data from row 3. Two extra columns (M, N) are hidden;
+the bot uses them to find and replace a department's rows when a day's file is sent again.
+"""
 from __future__ import annotations
 
 import threading
@@ -12,9 +17,14 @@ from excel_io import Row
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SUMMARY = "Summary"
-DEPT_HEADER = ["Date", "Supplier", "Amount (USD)", "Comment", "Submitted by", "Submitted at"]
-SUMMARY_HEADER = ["Date", "Department", "Limit (USD)", "Requested (USD)", "Remaining (USD)"]
 RAW = "RAW"  # RAW keeps text as text, so a supplier named "=1+1" can never run as a formula
+USER = "USER_ENTERED"
+
+# Same as the old sheet (blank headers stay blank), plus the two hidden bot columns.
+HEADER = ["", "Day", "Код контрагента", "Supplier Uz", "Sum", "for What", "", "KM",
+          "Berilishi kerak bo'lgan sana", "", "Priority", "", "Bot: date", "Bot: submitted by"]
+SUMMARY_HEADER = ["Date", "Department", "Total (sum)", "Suppliers", "Submitted at"]
+DATE_KEY_COL = 13  # M
 
 
 def contiguous_groups(rows: list[int]) -> list[tuple[int, int]]:
@@ -28,6 +38,25 @@ def contiguous_groups(rows: list[int]) -> list[tuple[int, int]]:
     return groups
 
 
+def day_label(now: datetime) -> str:
+    """'2-December', the way the Day column is written in the finance sheet."""
+    return f"{now.day}-{now:%B}"
+
+
+def make_rows(dept: str, rows: list[Row], now: datetime, who: str) -> list[list]:
+    iso, label = now.date().isoformat(), day_label(now)
+    stamp = f"{who}, {now:%Y-%m-%d %H:%M}"
+    return [["", label, " / ".join(r.codes), r.supplier, r.amount, r.purpose, "", dept_title(dept),
+             r.due, "", "", "", iso, stamp] for r in rows]
+
+
+def _trim(values: list[str]) -> list[str]:
+    values = list(values)
+    while values and values[-1] == "":
+        values.pop()
+    return values
+
+
 class PaymentSheet:
     def __init__(self, credentials_file, spreadsheet_id: str):
         creds = Credentials.from_service_account_file(str(credentials_file), scopes=SCOPES)
@@ -35,39 +64,89 @@ class PaymentSheet:
         self._spreadsheet_id = spreadsheet_id
         self._lock = threading.Lock()
 
-    def _tab(self, spreadsheet, title: str, header: list[str]):
-        try:
-            return spreadsheet.worksheet(title)
-        except gspread.WorksheetNotFound:
-            ws = spreadsheet.add_worksheet(title=title, rows=200, cols=len(header))
-            ws.update(range_name="A1", values=[header], value_input_option=RAW)
-            ws.freeze(rows=1)
-            ws.format("A1:Z1", {"textFormat": {"bold": True}})
-            return ws
+    # ---- tabs ----
+    def _init_dept_layout(self, ws) -> None:
+        ws.update(range_name="E1", values=[["=SUBTOTAL(109,E3:E)"]], value_input_option=USER)
+        ws.update(range_name="A2", values=[HEADER], value_input_option=RAW)
+        ws.freeze(rows=2)
+        ws.format("A2:N2", {"textFormat": {"bold": True}})
+        ws.format("E1:E", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}})
+        ws.format("E3:E", {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}})
+        ws.hide_columns(DATE_KEY_COL - 1, DATE_KEY_COL + 1)  # M:N
 
-    def _delete_day(self, ws, day: str) -> None:
-        col = ws.col_values(1)
-        todo = [i + 1 for i, v in enumerate(col) if i > 0 and v == day]
+    @staticmethod
+    def _find(sp, title: str):
+        """Google tab names are case-insensitive, so 'Newborn' and 'NewBorn' are the same tab."""
+        for w in sp.worksheets():
+            if w.title.casefold() == title.casefold():
+                return w
+        return None
+
+    def _dept_tab(self, sp, dept: str):
+        title = dept_title(dept)
+        ws = self._find(sp, title)
+        if ws is None:
+            ws = sp.add_worksheet(title=title, rows=1000, cols=len(HEADER))
+            self._init_dept_layout(ws)
+            return ws
+        if _trim(ws.row_values(2)) == _trim(HEADER):
+            if ws.title != title:
+                ws.update_title(title)
+            return ws
+        # A tab from an older version of the bot has a different layout.
+        if sum(1 for r in ws.get_all_values() if any(r)) <= 1:
+            ws.clear()
+            if ws.col_count < len(HEADER):
+                ws.add_cols(len(HEADER) - ws.col_count)
+            self._init_dept_layout(ws)
+            return ws
+        old = {w.title.casefold() for w in sp.worksheets()}
+        n, new_title = 1, f"{title} (old)"
+        while new_title.casefold() in old:
+            n += 1
+            new_title = f"{title} (old {n})"
+        ws.update_title(new_title)
+        return self._dept_tab(sp, dept)
+
+    def _summary_tab(self, sp):
+        ws = self._find(sp, SUMMARY)
+        if ws is not None:
+            if _trim(ws.row_values(1)) != SUMMARY_HEADER:
+                ws.update(range_name="A1", values=[SUMMARY_HEADER], value_input_option=RAW)
+            return ws
+        ws = sp.add_worksheet(title=SUMMARY, rows=200, cols=len(SUMMARY_HEADER))
+        ws.update(range_name="A1", values=[SUMMARY_HEADER], value_input_option=RAW)
+        ws.freeze(rows=1)
+        ws.format("A1:Z1", {"textFormat": {"bold": True}})
+        return ws
+
+    # ---- writing ----
+    def _delete_day(self, ws, iso: str) -> None:
+        col = ws.col_values(DATE_KEY_COL)
+        todo = [i + 1 for i, v in enumerate(col) if i >= 2 and v == iso]
         for start, end in reversed(contiguous_groups(todo)):
             ws.delete_rows(start, end)
 
-    def publish(self, day: str, department: str, rows: list[Row], who: str, now: datetime) -> None:
-        """Replace the department's rows for `day` with `rows`."""
-        stamp = f"{now:%Y-%m-%d %H:%M}"
-        values = [[day, r.supplier, r.amount, r.comment, who, stamp] for r in rows]
+    def publish(self, dept: str, rows: list[Row], who: str, now: datetime) -> None:
+        """Replace the department's rows for today's date with `rows`."""
+        values = make_rows(dept, rows, now, who)
         with self._lock:
             sp = self._client.open_by_key(self._spreadsheet_id)
-            ws = self._tab(sp, dept_title(department), DEPT_HEADER)
-            self._delete_day(ws, day)
-            ws.append_rows(values, value_input_option=RAW, table_range="A1")
+            ws = self._dept_tab(sp, dept)
+            self._delete_day(ws, now.date().isoformat())
+            first = len(ws.col_values(4)) + 1  # next free row under the Supplier column
+            first = max(first, 3)
+            last = first + len(values) - 1
+            if last > ws.row_count:
+                ws.add_rows(last - ws.row_count + 100)
+            ws.update(range_name=f"A{first}", values=values, value_input_option=RAW)
 
-    def update_summary(self, day: str, department: str, limit: float, requested: float) -> None:
-        row = [day, dept_title(department), limit, requested, round(limit - requested, 2)]
+    def update_summary(self, day: str, department: str, total: float, suppliers: int, now: datetime) -> None:
+        row = [day, dept_title(department), total, suppliers, f"{now:%Y-%m-%d %H:%M}"]
         with self._lock:
             sp = self._client.open_by_key(self._spreadsheet_id)
-            ws = self._tab(sp, SUMMARY, SUMMARY_HEADER)
-            existing = ws.get_all_values()
-            for i, r in enumerate(existing, start=1):
+            ws = self._summary_tab(sp)
+            for i, r in enumerate(ws.get_all_values(), start=1):
                 if i > 1 and r[:2] == [day, dept_title(department)]:
                     ws.update(range_name=f"A{i}:E{i}", values=[row], value_input_option=RAW)
                     return
@@ -78,5 +157,5 @@ class PaymentSheet:
         with self._lock:
             sp = self._client.open_by_key(self._spreadsheet_id)
             for d in DEPARTMENTS:
-                self._tab(sp, dept_title(d), DEPT_HEADER)
-            self._tab(sp, SUMMARY, SUMMARY_HEADER)
+                self._dept_tab(sp, d)
+            self._summary_tab(sp)

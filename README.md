@@ -1,46 +1,54 @@
 # Daily payment requests bot
 
-Category managers (CMs) tell the payment manager, once a day, how much they want to pay each supplier. This bot replaces the back-and-forth: CMs fill one Excel form, send it to the bot, and finance and the payment manager read everything in one Google Sheet.
+Category managers send the payment manager, once a day, a list of suppliers and how much to pay each. This bot collects those Excel forms from all departments into one Google Sheet, in the same format finance already uses ("Payment Priority" sheet).
 
-## Daily flow
+Limits are agreed verbally between the payment manager and the category managers; the bot does not check or store them.
 
-1. The payment manager divides the day's money: `/setlimit boys 10000` (several departments at once, one per line). Each department's CM gets a message with their limit.
-2. The CM gets the form with `/template`, fills in **Supplier**, **Amount (USD)** and an optional **Comment**, and sends the file to the bot.
-3. The bot checks the file. If any amount is invalid, or the total is **over the department's limit**, nothing is uploaded and the CM is told why. Otherwise the rows go to the department's tab in the Google Sheet, and the payment manager is notified.
-4. Re-sending a file the same day **replaces** that department's earlier rows for the day. Other days are never touched.
+## How people use it
 
-The department comes from who the sender is, not from the file, so a CM cannot post into another department.
+1. Send `/start` and tap your department: Bottom, Boys, Girls, Footwear, NewBorn or Accessories.
+2. The bot sends the Excel form. Fill in:
+   - **Supplier Uz**: pick the supplier from the dropdown (names only; managers never see codes)
+   - **Sum**: the amount in sum
+   - **for What**: Zakup, Qarz or Avans
+   - **Berilishi kerak bo'lgan sana**: the date it must be paid
+3. Send the file back. The bot looks up each supplier's **Код контрагента** and writes the rows to the department's tab. Payment managers get a Telegram message with the department and total.
+
+If a supplier is not in the supplier list (or a sum is not a number), nothing is uploaded and the bot lists the rows to fix, suggesting the closest names. The bot never guesses: "G-83" is not accepted for "G-38".
+
+Sending a new file for the same department on the same day **replaces** its earlier rows for that day. Other days are never touched.
 
 ## Google Sheet layout
 
-- One tab per department: Bottom, Boys, Girls, Footwear, Newborn, Accessories. Columns: Date, Supplier, Amount (USD), Comment, Submitted by, Submitted at. New days are appended below.
-- A **Summary** tab: Date, Department, Limit, Requested, Remaining.
+One tab per department, with the same columns as the old "Uzb" tab:
 
-Tabs are created automatically when the bot starts. Currency is USD.
+| A | B | C | D | E | F | G | H | I | J | K | L |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| | Day | Код контрагента | Supplier Uz | Sum | for What | | KM | Berilishi kerak bo'lgan sana | | Priority | |
+
+- Row 1 holds the total of Sum (`E1`), row 2 the headers, data starts on row 3.
+- Filled by the bot: Day (`2-December`), the code, the official supplier name, Sum, for What, KM (the department), the due date. Columns G, J, K (Priority) are left empty for the payment manager.
+- Two hidden columns (M, N) hold the date key the bot needs to replace a day's rows, and who submitted.
+- A **Summary** tab shows one row per department per day: total, number of suppliers and time.
+
+If the same supplier name appears twice in the supplier list with different codes, the bot cannot know which one is meant. It writes both codes in the code cell (`A00-1 / A00-2`) and warns the category manager and the payment managers.
+
+## Supplier list
+
+`suppliers.xlsx` (path set by `SUPPLIERS_FILE`) has two columns: **Код контрагента** and **Наименование контрагента**. It is re-read automatically when the file changes, so to update the list just replace the file; no restart is needed. It is not uploaded to GitHub.
 
 ## Setup
 
 1. Create a bot with [@BotFather](https://t.me/BotFather) and copy the token.
 2. In [Google Cloud Console](https://console.cloud.google.com): create a project, enable the **Google Sheets API**, create a service account and download a JSON key. Save it here as `service_account.json`.
-3. Create an empty Google Spreadsheet and share it with the service account's `client_email` as **Editor**. Share it with finance as viewers.
-4. Copy `.env.example` to `.env`. Fill in `BOT_TOKEN`, `SPREADSHEET_ID` and `PAYMENT_MANAGER_IDS`. Anyone can learn their Telegram id by sending `/myid` to the bot.
-5. Run:
+3. Create a Google Spreadsheet and share it with the service account's `client_email` as **Editor**. Share it with finance as viewers.
+4. Put the supplier list here as `suppliers.xlsx`.
+5. Copy `.env.example` to `.env` and fill in `BOT_TOKEN`, `SPREADSHEET_ID` and `PAYMENT_MANAGER_IDS` (Telegram user ids that get a message for every upload, comma-separated).
+6. Run:
 
 ```powershell
 pip install -r requirements.txt
 python bot.py
 ```
 
-6. The payment manager registers each CM: `/addcm 111222333 boys Ann` (the CM first sends `/myid` to get the number). `/managers` lists them, `/removecm <id>` removes one.
-
-## Commands
-
-| Who | Command | What |
-|---|---|---|
-| Payment manager | `/setlimit <dept> <amount>` | Today's limit (limits are per day; no limit set = uploads are refused) |
-| Payment manager | `/limits` | Limit, requested and remaining for every department today |
-| Payment manager | `/addcm`, `/removecm`, `/managers` | Manage category managers |
-| Category manager | `/template`, `/mylimit`, send `.xlsx` | Get the form, see the limit, submit |
-| Anyone | `/myid`, `/help` | Telegram id, help |
-
-Tests: `python -m pytest tests`
+Anyone who finds the bot can pick a department and submit, so keep the bot's username within your team. Tests: `python -m pytest tests`

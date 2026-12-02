@@ -1,29 +1,48 @@
-"""Payment-request Excel template: build it for managers, parse what they send back."""
+"""Payment-request Excel form: build it for category managers, parse what they send back."""
 from __future__ import annotations
 
+import datetime as dt
 import io
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
+from openpyxl.worksheet.datavalidation import DataValidation
+
+from suppliers import SupplierBook
+
+# Headers use the same words as the finance sheet.
+FORM_HEADERS = ["Supplier Uz", "Sum", "for What", "Berilishi kerak bo'lgan sana"]
+PURPOSES = ["Zakup", "Qarz", "Avans"]
+FORM_ROWS = 200
 
 SUPPLIER_KEYS = ("supplier", "поставщик", "postavshik", "ta'minotchi", "yetkazib beruvchi")
-AMOUNT_KEYS = ("amount", "сумм", "summa", "miqdor")
-COMMENT_KEYS = ("comment", "коммент", "примеч", "izoh")
+AMOUNT_KEYS = ("sum", "amount", "сумм", "summa", "miqdor")
+PURPOSE_KEYS = ("for what", "назначение", "maqsad", "purpose")
+DATE_KEYS = ("berilishi", "sana", "due", "срок", "дата")
 MAX_ERRORS = 10
 
 
 @dataclass
 class Row:
-    supplier: str
+    supplier: str  # official name from the supplier list
+    codes: list[str]  # one code normally; several when the list has the same name twice
     amount: float
-    comment: str
+    purpose: str
+    due: str
+
+
+@dataclass
+class Result:
+    rows: list[Row] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 def parse_amount(value) -> float | None:
-    """Number or text like '1 200,50' -> 1200.5. None when it is not a number."""
+    """Number or text like '1 200 000,50' -> 1200000.5. None when it is not a number."""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
@@ -41,24 +60,49 @@ def parse_amount(value) -> float | None:
         return None
 
 
-def build_template() -> bytes:
+def format_due(value) -> str:
+    """Dates are written like the finance sheet writes them: '21-June'."""
+    if isinstance(value, (dt.datetime, dt.date)):
+        return f"{value.day}-{value:%B}"
+    return str(value).strip() if value is not None else ""
+
+
+def build_template(names: list[str]) -> bytes:
+    """The form. Supplier names (never codes) are offered as a dropdown from a hidden sheet."""
     wb = Workbook()
     ws = wb.active
     ws.title = "Payment request"
-    ws.append(["Supplier", "Amount (USD)", "Comment"])
+    ws.append(FORM_HEADERS)
     for cell in ws[1]:
         cell.font = Font(bold=True)
-    ws.column_dimensions["A"].width = 38
-    ws.column_dimensions["B"].width = 16
-    ws.column_dimensions["C"].width = 40
+    for col, width in zip("ABCD", (60, 18, 14, 30)):
+        ws.column_dimensions[col].width = width
     ws.freeze_panes = "A2"
+
+    lst = wb.create_sheet("Suppliers")
+    for n in names:
+        lst.append([n])
+    lst.sheet_state = "hidden"
+
+    last = FORM_ROWS + 1
+    dv_supplier = DataValidation(type="list", formula1=f"=Suppliers!$A$1:$A${max(len(names), 1)}",
+                                 allow_blank=True, showErrorMessage=False)
+    dv_supplier.promptTitle, dv_supplier.prompt = "Supplier", "Pick the supplier from the list"
+    dv_supplier.showInputMessage = True
+    dv_purpose = DataValidation(type="list", formula1='"' + ",".join(PURPOSES) + '"',
+                                allow_blank=True, showErrorMessage=False)
+    ws.add_data_validation(dv_supplier)
+    ws.add_data_validation(dv_purpose)
+    dv_supplier.add(f"A2:A{last}")
+    dv_purpose.add(f"C2:C{last}")
+    for r in range(2, last + 1):
+        ws[f"B{r}"].number_format = "#,##0"
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
-def _find_columns(rows: list[tuple]) -> tuple[int, int, int, int | None] | None:
-    """(header_row_index, supplier_col, amount_col, comment_col) from the first rows."""
+def _find_columns(rows: list[tuple]) -> tuple[int, dict[str, int | None]] | None:
     for i, row in enumerate(rows[:15]):
         cells = [str(c).strip().lower() if c is not None else "" for c in row]
 
@@ -70,46 +114,60 @@ def _find_columns(rows: list[tuple]) -> tuple[int, int, int, int | None] | None:
 
         s, a = find(SUPPLIER_KEYS), find(AMOUNT_KEYS)
         if s is not None and a is not None and s != a:
-            return i, s, a, find(COMMENT_KEYS)
+            return i, {"supplier": s, "amount": a, "purpose": find(PURPOSE_KEYS), "due": find(DATE_KEYS)}
     return None
 
 
-def parse_submission(path: Path) -> tuple[list[Row], list[str]]:
-    """Return (rows, errors). Errors mean the file must not be accepted."""
+def parse_submission(path: Path, book: SupplierBook) -> Result:
+    """Check the form and look every supplier up. Any error means nothing may be uploaded."""
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
-        ws = wb.worksheets[0]
+        ws = next((w for w in wb.worksheets if w.sheet_state == "visible"), wb.worksheets[0])
         all_rows = [tuple(r) for r in ws.iter_rows(values_only=True)]
     finally:
         wb.close()
-    cols = _find_columns(all_rows)
-    if not cols:
-        return [], ["Header row not found. Use the template from /template "
-                    "(columns: Supplier, Amount (USD), Comment)."]
-    header, s_col, a_col, c_col = cols
-    rows: list[Row] = []
-    errors: list[str] = []
+    out = Result()
+    found = _find_columns(all_rows)
+    if not found:
+        out.errors.append("Header row not found. Use the form the bot sent you "
+                          "(columns: Supplier Uz, Sum, for What, Berilishi kerak bo'lgan sana).")
+        return out
+    header, cols = found
+
+    def cell(r, key):
+        j = cols[key]
+        return r[j] if j is not None and j < len(r) else None
+
     for idx in range(header + 1, len(all_rows)):
         r = all_rows[idx]
-
-        def cell(j):
-            return r[j] if j is not None and j < len(r) else None
-
-        supplier = str(cell(s_col)).strip() if cell(s_col) is not None else ""
-        raw_amount = cell(a_col)
-        if not supplier and (raw_amount is None or str(raw_amount).strip() == ""):
+        typed = str(cell(r, "supplier")).strip() if cell(r, "supplier") is not None else ""
+        raw_amount = cell(r, "amount")
+        if not typed and (raw_amount is None or str(raw_amount).strip() == ""):
             continue
         line = idx + 1
         amount = parse_amount(raw_amount)
-        if not supplier:
-            errors.append(f"Row {line}: supplier is empty")
-        elif amount is None:
-            errors.append(f"Row {line} ({supplier}): amount is not a number")
-        elif amount <= 0:
-            errors.append(f"Row {line} ({supplier}): amount must be greater than 0")
-        else:
-            comment = cell(c_col)
-            rows.append(Row(supplier, round(amount, 2), str(comment).strip() if comment is not None else ""))
-    if len(errors) > MAX_ERRORS:
-        errors = errors[:MAX_ERRORS] + [f"... and {len(errors) - MAX_ERRORS} more"]
-    return rows, errors
+        if not typed:
+            out.errors.append(f"Row {line}: supplier is empty")
+            continue
+        if amount is None:
+            out.errors.append(f"Row {line} ({typed}): sum is not a number")
+            continue
+        if amount <= 0:
+            out.errors.append(f"Row {line} ({typed}): sum must be greater than 0")
+            continue
+        m = book.lookup(typed)
+        if m.name is None:
+            hint = f" Did you mean: {'; '.join(m.suggestions)}?" if m.suggestions else ""
+            out.errors.append(f"Row {line}: supplier '{typed}' is not in the supplier list.{hint}")
+            continue
+        if len(m.codes) > 1:
+            out.warnings.append(f"{m.name} has {len(m.codes)} codes in the supplier list "
+                                f"({', '.join(m.codes)}); all were written, the payment manager will pick one.")
+        purpose = cell(r, "purpose")
+        out.rows.append(Row(m.name, m.codes, round(amount, 2),
+                            str(purpose).strip() if purpose is not None else "",
+                            format_due(cell(r, "due"))))
+    if len(out.errors) > MAX_ERRORS:
+        more = len(out.errors) - MAX_ERRORS
+        out.errors = out.errors[:MAX_ERRORS] + [f"... and {more} more"]
+    return out
