@@ -1,0 +1,15 @@
+[Unit]
+Description=Payment requests Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=paymentbot
+WorkingDirectory=/opt/payment_bot
+ExecStart=/opt/payment_bot/.venv/bin/python bot.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
