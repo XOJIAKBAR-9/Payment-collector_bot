@@ -74,9 +74,9 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
         await state.set_state(Flow.waiting_file)
         await state.update_data(dept=dept)
         await call.message.answer_document(
-            BufferedInputFile(build_template(book.names()), f"{dept}_payment_request.xlsx"),
+            BufferedInputFile(build_template(book), f"{dept}_payment_request.xlsx"),
             parse_mode="HTML",
-            caption=(f"{dept_title(dept)}. Ushbu shaklni to'ldirib, menga fayl sifatida qaytaring.\n"
+            caption=(f"{dept_title(dept)}. Ushbu shaklni to'ldirib, botga fayl sifatida yuboring.\n"
                      "• <b>Supplier Uz: 1C DAGI BILAN BIR XIL NOM BO'LISHI SHART!!!</b>\n"
                      "• Sum: summa\n"
                      "• for What: Zakup, Qarz yoki Avans\n"
@@ -91,7 +91,7 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
             return
         doc = message.document
         if not (doc.file_name or "").lower().endswith(".xlsx"):
-            await message.answer("Iltimos, shaklni .xlsx fayl sifatida yuboring.")
+            await message.answer("Iltimos, shaklni botga .xlsx fayl sifatida yuboring.")
             return
         if doc.file_size and doc.file_size > cfg.max_file_bytes:
             await message.answer("Fayl juda katta.")
@@ -109,11 +109,11 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
             return
         rows = result.rows
         if result.errors:
-            await status.edit_text("❌ Hech narsa yuklanmadi. Iltimos, tuzatib, faylni qayta yuboring:\n"
+            await status.edit_text("❌ Hech narsa yuklanmadi. Iltimos, tuzatib, faylni botga qayta yuboring:\n"
                                    + "\n".join(result.errors))
             return
         if not rows:
-            await status.edit_text("❌ Faylda ta'minotchilar yo'q. Shaklni to'ldirib, qayta yuboring.")
+            await status.edit_text("❌ Faylda ta'minotchilar yo'q. Shaklni to'ldirib, botga qayta yuboring.")
             return
         total = round(sum(r.amount for r in rows), 2)
         user = message.from_user
@@ -149,7 +149,7 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
     @router.message(private)
     async def fallback(message: Message, state: FSMContext) -> None:
         if (await state.get_data()).get("dept"):
-            await message.answer("Iltimos, to'ldirilgan Excel faylni (.xlsx) yuboring. Bo'limni almashtirish uchun /start yuboring.")
+            await message.answer("Iltimos, to'ldirilgan Excel faylni (.xlsx) botga yuboring. Bo'limni almashtirish uchun /start yuboring.")
         else:
             await show_menu(message, state)
 

@@ -126,15 +126,40 @@ def test_missing_header(tmp_path, book):
     assert res.errors and "Sarlavha" in res.errors[0]
 
 
+def excel_block(index, query):
+    q = query.lower()
+    hits = [i for i, (k, _) in enumerate(index) if k.lower().startswith(q)]
+    if not hits:
+        return None
+    assert hits == list(range(hits[0], hits[-1] + 1)), "matches must be one contiguous block"
+    return [n for _, n in index[hits[0]:hits[-1] + 1]]
+
+
+def test_supplier_cell_text_gives_suggestions(tmp_path):
+    p = tmp_path / "s.xlsx"
+    wb = Workbook(); ws = wb.active
+    ws.append(["Код контрагента", "Наименование контрагента"])
+    for i, n in enumerate(["AVA KIDS", "Kids Ava Group", "Aprotex", "Sunbaby", "Prom Textile"]):
+        ws.append([f"A-{i}", n])
+    wb.save(p)
+    idx = SupplierBook(p).search_index()
+    assert excel_block(idx, "ava kids") == ["AVA KIDS"]
+    assert set(excel_block(idx, "ava")) == {"AVA KIDS", "Kids Ava Group"} or excel_block(idx, "ava") == ["AVA KIDS"]
+    assert excel_block(idx, "zzz") is None
+    from excel_io import SUPPLIER_LIST_FORMULA
+    assert len(SUPPLIER_LIST_FORMULA) < 255
+    assert "IFERROR" not in SUPPLIER_LIST_FORMULA  # breaks the dropdown in Excel (arrow does not open)
+
+
 def test_template_has_dropdown_without_codes(tmp_path, book):
     p = tmp_path / "t.xlsx"
-    p.write_bytes(build_template(book.names()))
+    p.write_bytes(build_template(book))
     wb = load_workbook(p)
     form_ws, list_ws = wb["Payment request"], wb["Suppliers"]
     assert list_ws.sheet_state == "hidden"
     assert [c.value for c in form_ws[1]] == ["Supplier Uz", "Sum", "for What", "Commentariya",
                                              "Berilishi kerak bo'lgan sana"]
-    assert len(form_ws.data_validations.dataValidation) == 2  # supplier and for What; the comment is free text
+    assert len(form_ws.data_validations.dataValidation) == 3  # supplier, for What and Commentariya (Perechesleniya choice)
     everything = [c.value for ws in wb for row in ws.iter_rows() for c in row if c.value]
     assert not any("A00-" in str(v) or "C-000" in str(v) for v in everything)  # managers never see codes
     res = parse_submission(p, book)  # an empty form parses to nothing, without errors

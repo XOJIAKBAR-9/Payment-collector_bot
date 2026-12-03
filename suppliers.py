@@ -6,6 +6,7 @@ The file is re-read automatically when it changes, so updating the list needs no
 from __future__ import annotations
 
 import difflib
+import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,6 +84,23 @@ class SupplierBook:
     def names(self) -> list[str]:
         self._fresh()
         return list(self._names)
+
+    def search_index(self) -> list[tuple[str, str]]:
+        """(key, name) pairs sorted by key, behind the suggestions in the Excel form's supplier cell.
+
+        Every name gets one key per word ("Baby Pro Group" -> "Baby Pro Group", "Pro Group", "Group"),
+        so a name is found by typing the start of any of its words. Matching keys sit next to each
+        other, which lets the dropdown formula return them as one block.
+        """
+        pairs: list[tuple[str, str]] = []
+        for name in self.names():
+            words = name.split()
+            for i in range(len(words)):
+                key = re.sub(r"^[\W_]+", "", " ".join(words[i:]))
+                if key:
+                    pairs.append((key, name))
+        pairs.sort(key=lambda p: (p[0].lower(), p[1].lower()))
+        return pairs
 
     def lookup(self, text: str) -> Match:
         self._fresh()

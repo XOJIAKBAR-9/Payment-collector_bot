@@ -10,10 +10,10 @@ The bot speaks Uzbek only (buttons, form instructions, errors and confirmations)
 
 1. Send `/start` and tap your department: Bottom, Boys, Girls, Footwear, NewBorn or Accessories.
 2. The bot sends the Excel form. Fill in:
-   - **Supplier Uz**: pick the supplier from the dropdown (names only; managers never see codes)
+   - **Supplier Uz**: pick the supplier from the dropdown (names only; managers never see codes). To find one quickly, type the start of any word of the name (e.g. `ava kids`), press Enter, then open the arrow: matching suppliers are listed first; with no match the full A-Z list shows. Typing is not blocked; the bot checks on upload that the name is exactly the 1C name.
    - **Sum**: the amount in sum
    - **for What**: Zakup, Qarz or Avans
-   - **Commentariya**: whether it is a Perechesleniya, and which region (viloyat) it is from. A comment mentioning `Perechesleniya` marks a bank transfer
+   - **Commentariya**: pick `Perechesleniya` from the dropdown if it is a bank transfer (so it is never misspelled), and add which region (viloyat) it is from by typing. A comment containing `Perechesleniya` marks a bank transfer
    - **Berilishi kerak bo'lgan sana**: the date it must be paid
 3. Send the file back. The bot looks up each supplier's **Код контрагента** and writes the rows to the department's tab. Payment managers get a Telegram message with the department and total.
 

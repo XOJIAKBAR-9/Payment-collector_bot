@@ -8,7 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Font
+from openpyxl.comments import Comment
+from openpyxl.styles import Font, PatternFill
+from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from suppliers import SupplierBook
@@ -76,7 +78,18 @@ def format_due(value) -> str:
     return str(value).strip() if value is not None else ""
 
 
-def build_template(names: list[str]) -> bytes:
+# Dropdown source for "Supplier Uz" (row 2; Excel adjusts the row for the rows below). The cell's own
+# text is the search: if it matches the start of any word of a supplier name, those suppliers are
+# listed (first match at the top); otherwise the full A-Z list. Typing stays free (no strict check).
+# Only old functions here: Excel does not recognise IFERROR inside a dropdown rule loaded from a
+# file, and the arrow then does not open at all.
+SUPPLIER_LIST_FORMULA = (
+    '=IF($A2="",SUP_ALL,IF(COUNTIF(SUP_KEYS,$A2&"*")=0,SUP_ALL,'
+    'OFFSET(SupSearch!$B$1,MATCH($A2&"*",SUP_KEYS,0)-1,0,COUNTIF(SUP_KEYS,$A2&"*"),1)))'
+)
+
+
+def build_template(book: SupplierBook) -> bytes:
     """The form. Supplier names (never codes) are offered as a dropdown from a hidden sheet."""
     wb = Workbook()
     ws = wb.active
@@ -84,26 +97,39 @@ def build_template(names: list[str]) -> bytes:
     ws.append(FORM_HEADERS)
     for cell in ws[1]:
         cell.font = Font(bold=True)
-    for col, width in zip("ABCDE", (60, 18, 14, 18, 30)):
+    for col, width in zip("ABCDE", (60, 18, 14, 28, 30)):
         ws.column_dimensions[col].width = width
     ws.freeze_panes = "A2"
 
+    names = book.names()
+    index = book.search_index()
     lst = wb.create_sheet("Suppliers")
     for n in names:
         lst.append([n])
     lst.sheet_state = "hidden"
+    srch = wb.create_sheet("SupSearch")
+    for key, name in index:
+        srch.append([key, name])
+    srch.sheet_state = "hidden"
+    for dn, ref in (("SUP_ALL", f"Suppliers!$A$1:$A${max(len(names), 1)}"),
+                    ("SUP_KEYS", f"SupSearch!$A$1:$A${max(len(index), 1)}")):
+        wb.defined_names[dn] = DefinedName(dn, attr_text=ref)
 
     last = FORM_ROWS + 1
-    dv_supplier = DataValidation(type="list", formula1=f"=Suppliers!$A$1:$A${max(len(names), 1)}",
+    dv_supplier = DataValidation(type="list", formula1=SUPPLIER_LIST_FORMULA,
                                  allow_blank=True, showErrorMessage=False)
-    dv_supplier.promptTitle, dv_supplier.prompt = "Supplier", "1C DAGI BILAN BIR XIL NOM BO'LISHI SHART! Ro'yxatdan tanlang"
+    dv_supplier.promptTitle, dv_supplier.prompt = "Supplier", "1C DAGI BILAN BIR XIL NOM BO'LISHI SHART! Nomning boshini yozing, so'ng strelkani bosib ro'yxatdan tanlang"
     dv_supplier.showInputMessage = True
     dv_purpose = DataValidation(type="list", formula1='"' + ",".join(PURPOSES) + '"',
                                 allow_blank=True, showErrorMessage=False)
-    for dv in (dv_supplier, dv_purpose):
+    # Pick "Perechesleniya" from the list so it is never misspelled; other text is still allowed.
+    dv_comment = DataValidation(type="list", formula1=f'"{PERECHESLENIYA}"',
+                                allow_blank=True, showErrorMessage=False)
+    for dv in (dv_supplier, dv_purpose, dv_comment):
         ws.add_data_validation(dv)
     dv_supplier.add(f"A2:A{last}")
     dv_purpose.add(f"C2:C{last}")
+    dv_comment.add(f"D2:D{last}")
     for r in range(2, last + 1):
         ws[f"B{r}"].number_format = "#,##0"
     buf = io.BytesIO()
