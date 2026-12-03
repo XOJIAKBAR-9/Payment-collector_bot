@@ -35,7 +35,7 @@ def book(tmp_path):
     return SupplierBook(p)
 
 
-def form(tmp_path, rows, header=("Supplier Uz", "Sum", "for What", "Perechesleniya", "Berilishi kerak bo'lgan sana")):
+def form(tmp_path, rows, header=("Supplier Uz", "Sum", "for What", "Commentariya", "Berilishi kerak bo'lgan sana")):
     wb = Workbook()
     ws = wb.active
     ws.append(list(header))
@@ -90,17 +90,17 @@ def test_book_reloads_when_file_changes(book, tmp_path):
 
 def test_parse_submission_ok(tmp_path, book):
     p = form(tmp_path, [
-        ("aqida kids p-11", 30000000, "Zakup", "perechesleniya", dt.datetime(2026, 12, 21)),
+        ("aqida kids p-11", 30000000, "Zakup", "Perechesleniya orqali, juma kuni", dt.datetime(2026, 12, 21)),
         (None, None, None, None, None),
         ("А.САХИЙ ЯНГИ G-83 ГУЛМУРОД ТАШКЕНТ", "25 000 000,5", None, None, "5-December"),
         ("Aqida kids P-11", 10, "Perechesleniya", None, None),
     ])
     res = parse_submission(p, book)
     assert res.errors == [] and res.warnings == []
-    assert [(r.supplier, r.codes, r.amount, r.purpose, r.transfer, r.due) for r in res.rows] == [
-        ("Aqida kids P-11", ["A00-00003"], 30000000.0, "Zakup", "Perechesleniya", "21-December"),
+    assert [(r.supplier, r.codes, r.amount, r.purpose, r.comment, r.due) for r in res.rows] == [
+        ("Aqida kids P-11", ["A00-00003"], 30000000.0, "Zakup", "Perechesleniya orqali, juma kuni", "21-December"),
         ("А.САХИЙ ЯНГИ G-83 ГУЛМУРОД ТАШКЕНТ", ["A00-00001"], 25000000.5, "", "", "5-December"),
-        # "Perechesleniya" typed under "for What" still counts as a transfer
+        # "Perechesleniya" typed under "for What" is moved to the comment
         ("Aqida kids P-11", ["A00-00003"], 10.0, "", "Perechesleniya", ""),
     ]
 
@@ -111,19 +111,19 @@ def test_parse_submission_errors(tmp_path, book):
     res = parse_submission(p, book)
     assert res.rows == []
     assert len(res.errors) == 4
-    assert "Row 2" in res.errors[0]
-    assert "not in the supplier list" in res.errors[3] and "Aqida kids P-11" in res.errors[3]
+    assert res.errors[0].startswith("2-qator")
+    assert "ro'yxatida yo'q" in res.errors[3] and "Aqida kids P-11" in res.errors[3]
 
 
 def test_parse_submission_warns_about_two_codes(tmp_path, book):
     res = parse_submission(form(tmp_path, [("Zukko Kitobxon", 10, "Qarz")]), book)
     assert res.errors == []
-    assert len(res.rows[0].codes) == 2 and "2 codes" in res.warnings[0]
+    assert len(res.rows[0].codes) == 2 and "2 ta kod" in res.warnings[0]
 
 
 def test_missing_header(tmp_path, book):
     res = parse_submission(form(tmp_path, [("x", 1)], header=("foo", "bar")), book)
-    assert res.errors and "Header" in res.errors[0]
+    assert res.errors and "Sarlavha" in res.errors[0]
 
 
 def test_template_has_dropdown_without_codes(tmp_path, book):
@@ -132,9 +132,9 @@ def test_template_has_dropdown_without_codes(tmp_path, book):
     wb = load_workbook(p)
     form_ws, list_ws = wb["Payment request"], wb["Suppliers"]
     assert list_ws.sheet_state == "hidden"
-    assert [c.value for c in form_ws[1]] == ["Supplier Uz", "Sum", "for What", "Perechesleniya",
+    assert [c.value for c in form_ws[1]] == ["Supplier Uz", "Sum", "for What", "Commentariya",
                                              "Berilishi kerak bo'lgan sana"]
-    assert len(form_ws.data_validations.dataValidation) == 3
+    assert len(form_ws.data_validations.dataValidation) == 2  # supplier and for What; the comment is free text
     everything = [c.value for ws in wb for row in ws.iter_rows() for c in row if c.value]
     assert not any("A00-" in str(v) or "C-000" in str(v) for v in everything)  # managers never see codes
     res = parse_submission(p, book)  # an empty form parses to nothing, without errors
@@ -144,7 +144,8 @@ def test_template_has_dropdown_without_codes(tmp_path, book):
 def test_make_rows_matches_old_sheet_columns():
     now = dt.datetime(2026, 12, 2, 14, 5)
     rows = make_rows("newborn", [Row("Aqida kids P-11", ["A00-00003"], 5000000.0, "Zakup", "", "5-December"),
-                                 Row("Aqida kids P-11", ["A00-00003"], 7.0, "Zakup", "Perechesleniya", "")],
+                                 Row("Aqida kids P-11", ["A00-00003"], 7.0, "Zakup", "Perechesleniya", ""),
+                                 Row("Aqida kids P-11", ["A00-00003"], 8.0, "Zakup", "Toshkentdan oladi", "")],
                      now, "Ann")
     r = rows[0]
     assert day_label(now) == "2-December"
@@ -154,17 +155,20 @@ def test_make_rows_matches_old_sheet_columns():
     assert r[12] == "2026-12-02" and "Ann" in r[13] and len(r) == 14
     # Perechesleniya: yellow G cell and "-Pr" after the department name, as in the finance sheet
     assert rows[1][6] == "Perechesleniya" and rows[1][7] == "NewBorn-Pr"
+    # any other comment is written to column G as typed, with no suffix
+    assert rows[2][6] == "Toshkentdan oladi" and rows[2][7] == "NewBorn"
 
 
 def test_color_rules_match_old_sheet():
     reqs = color_rule_requests(42)
-    assert len(reqs) == len(COLOR_RULES) == 3
+    assert len(reqs) == len(COLOR_RULES) == 4  # Zakup, Оплачено, and two spellings of Perechesleniya
     rules = {r["addConditionalFormatRule"]["rule"]["booleanRule"]["condition"]["values"][0]["userEnteredValue"]:
              r["addConditionalFormatRule"]["rule"] for r in reqs}
     zakup = rules["Zakup"]["booleanRule"]["format"]
     assert zakup["backgroundColor"] == {"red": 0.0, "green": 0.0, "blue": 1.0}  # #0000FF
     assert zakup["textFormat"]["foregroundColor"] == {"red": 1.0, "green": 1.0, "blue": 1.0}
-    yellow = rules["Perechesleniya"]
+    yellow = rules["perechesl"]  # "contains", so a longer comment about a transfer stays yellow
+    assert yellow["booleanRule"]["condition"]["type"] == "TEXT_CONTAINS"
     assert yellow["booleanRule"]["format"]["backgroundColor"] == {"red": 1.0, "green": 1.0, "blue": 0.0}
     assert yellow["ranges"][0]["startColumnIndex"] == 6  # column G
     assert rules["Zakup"]["ranges"][0]["startColumnIndex"] == 5  # column F

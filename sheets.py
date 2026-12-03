@@ -13,7 +13,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from config import DEPARTMENTS, dept_title
-from excel_io import PERECHESLENIYA, Row
+from excel_io import TRANSFER_KEYS, Row, is_transfer
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SUMMARY = "Summary"
@@ -26,12 +26,14 @@ HEADER = ["", "Day", "Код контрагента", "Supplier Uz", "Sum", "for
 SUMMARY_HEADER = ["Date", "Department", "Total (sum)", "Suppliers", "Submitted at"]
 DATE_KEY_COL = 13  # M
 
-# Cell colors copied from the finance sheet: (column index, text, background, text color).
+# Cell colors copied from the finance sheet: (column index, condition, text, background, text color).
 # They are conditional formatting rules, so a cell the payment manager edits later recolors too.
 COLOR_RULES = [
-    (5, "Zakup", "0000FF", "FFFFFF"),           # for What = Zakup: blue, white text
-    (5, "Оплачено", "8ED873", None),            # for What = Оплачено (paid): green
-    (6, PERECHESLENIYA, "FFFF00", None),        # Perechesleniya: yellow
+    (5, "TEXT_EQ", "Zakup", "0000FF", "FFFFFF"),     # for What = Zakup: blue, white text
+    (5, "TEXT_EQ", "Оплачено", "8ED873", None),      # for What = Оплачено (paid): green
+] + [
+    (6, "TEXT_CONTAINS", key, "FFFF00", None)        # comment about a transfer (Perechesleniya): yellow
+    for key in TRANSFER_KEYS
 ]
 
 
@@ -42,14 +44,14 @@ def _rgb(hex_color: str) -> dict:
 
 def color_rule_requests(sheet_id: int) -> list[dict]:
     requests = []
-    for i, (col, text, bg, fg) in enumerate(COLOR_RULES):
+    for i, (col, cond, text, bg, fg) in enumerate(COLOR_RULES):
         fmt = {"backgroundColor": _rgb(bg)}
         if fg:
             fmt["textFormat"] = {"foregroundColor": _rgb(fg)}
         requests.append({"addConditionalFormatRule": {"index": i, "rule": {
             "ranges": [{"sheetId": sheet_id, "startRowIndex": 2, "startColumnIndex": col,
                         "endColumnIndex": col + 1}],
-            "booleanRule": {"condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": text}]},
+            "booleanRule": {"condition": {"type": cond, "values": [{"userEnteredValue": text}]},
                             "format": fmt}}}})
     return requests
 
@@ -73,8 +75,8 @@ def day_label(now: datetime) -> str:
 def make_rows(dept: str, rows: list[Row], now: datetime, who: str) -> list[list]:
     iso, label = now.date().isoformat(), day_label(now)
     stamp = f"{who}, {now:%Y-%m-%d %H:%M}"
-    return [["", label, " / ".join(r.codes), r.supplier, r.amount, r.purpose, r.transfer,
-             dept_title(dept) + ("-Pr" if r.transfer == PERECHESLENIYA else ""),
+    return [["", label, " / ".join(r.codes), r.supplier, r.amount, r.purpose, r.comment,
+             dept_title(dept) + ("-Pr" if is_transfer(r.comment) else ""),
              r.due, "", "", "", iso, stamp] for r in rows]
 
 
@@ -117,8 +119,14 @@ class PaymentSheet:
         meta = sp.fetch_sheet_metadata(
             params={"fields": "sheets(properties.sheetId,conditionalFormats)"})
         tab = next(s for s in meta["sheets"] if s["properties"]["sheetId"] == ws.id)
-        if not tab.get("conditionalFormats"):
-            sp.batch_update({"requests": color_rule_requests(ws.id)})
+        have = [(cf["ranges"][0].get("startColumnIndex"), cf["booleanRule"]["condition"]["type"],
+                 cf["booleanRule"]["condition"]["values"][0]["userEnteredValue"])
+                for cf in tab.get("conditionalFormats", []) if "booleanRule" in cf]
+        want = [(col, cond, text) for col, cond, text, _, _ in COLOR_RULES]
+        if have != want:  # missing, or left by an older version of the bot: replace them all
+            drop = [{"deleteConditionalFormatRule": {"sheetId": ws.id, "index": i}}
+                    for i in reversed(range(len(tab.get("conditionalFormats", []))))]
+            sp.batch_update({"requests": drop + color_rule_requests(ws.id)})
         self._colored.add(ws.id)
 
     def _dept_tab(self, sp, dept: str):

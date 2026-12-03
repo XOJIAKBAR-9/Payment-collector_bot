@@ -14,15 +14,16 @@ from openpyxl.worksheet.datavalidation import DataValidation
 from suppliers import SupplierBook
 
 # Headers use the same words as the finance sheet.
-FORM_HEADERS = ["Supplier Uz", "Sum", "for What", "Perechesleniya", "Berilishi kerak bo'lgan sana"]
+FORM_HEADERS = ["Supplier Uz", "Sum", "for What", "Commentariya", "Berilishi kerak bo'lgan sana"]
 PURPOSES = ["Zakup", "Qarz", "Avans"]
-PERECHESLENIYA = "Perechesleniya"  # bank transfer: yellow cell, and the department gets "-Pr" in KM
+PERECHESLENIYA = "Perechesleniya"  # in the comment: yellow cell, and the department gets "-Pr" in KM
 FORM_ROWS = 200
 
 SUPPLIER_KEYS = ("supplier", "поставщик", "postavshik", "ta'minotchi", "yetkazib beruvchi")
 AMOUNT_KEYS = ("sum", "amount", "сумм", "summa", "miqdor")
 PURPOSE_KEYS = ("for what", "назначение", "maqsad", "purpose")
-TRANSFER_KEYS = ("perechesl", "перечисл", "o'tkazma")
+TRANSFER_KEYS = ("perechesl", "перечисл")  # words that mark a bank transfer
+COMMENT_KEYS = ("commentariya", "comment", "коммент", "izoh") + TRANSFER_KEYS
 DATE_KEYS = ("berilishi", "sana", "due", "срок", "дата")
 MAX_ERRORS = 10
 
@@ -33,7 +34,7 @@ class Row:
     codes: list[str]  # one code normally; several when the list has the same name twice
     amount: float
     purpose: str  # for What: Zakup / Qarz / Avans
-    transfer: str  # column G: PERECHESLENIYA, or whatever else was typed
+    comment: str  # column G, as typed; a comment about a transfer makes the KM "<Dept>-Pr"
     due: str
 
 
@@ -95,17 +96,14 @@ def build_template(names: list[str]) -> bytes:
     last = FORM_ROWS + 1
     dv_supplier = DataValidation(type="list", formula1=f"=Suppliers!$A$1:$A${max(len(names), 1)}",
                                  allow_blank=True, showErrorMessage=False)
-    dv_supplier.promptTitle, dv_supplier.prompt = "Supplier", "Pick the supplier from the list"
+    dv_supplier.promptTitle, dv_supplier.prompt = "Supplier", "1C DAGI BILAN BIR XIL NOM BO'LISHI SHART! Ro'yxatdan tanlang"
     dv_supplier.showInputMessage = True
     dv_purpose = DataValidation(type="list", formula1='"' + ",".join(PURPOSES) + '"',
                                 allow_blank=True, showErrorMessage=False)
-    dv_transfer = DataValidation(type="list", formula1=f'"{PERECHESLENIYA}"',
-                                 allow_blank=True, showErrorMessage=False)
-    for dv in (dv_supplier, dv_purpose, dv_transfer):
+    for dv in (dv_supplier, dv_purpose):
         ws.add_data_validation(dv)
     dv_supplier.add(f"A2:A{last}")
     dv_purpose.add(f"C2:C{last}")
-    dv_transfer.add(f"D2:D{last}")
     for r in range(2, last + 1):
         ws[f"B{r}"].number_format = "#,##0"
     buf = io.BytesIO()
@@ -126,7 +124,7 @@ def _find_columns(rows: list[tuple]) -> tuple[int, dict[str, int | None]] | None
         s, a = find(SUPPLIER_KEYS), find(AMOUNT_KEYS)
         if s is not None and a is not None and s != a:
             return i, {"supplier": s, "amount": a, "purpose": find(PURPOSE_KEYS),
-                       "transfer": find(TRANSFER_KEYS), "due": find(DATE_KEYS)}
+                       "comment": find(COMMENT_KEYS), "due": find(DATE_KEYS)}
     return None
 
 
@@ -141,8 +139,8 @@ def parse_submission(path: Path, book: SupplierBook) -> Result:
     out = Result()
     found = _find_columns(all_rows)
     if not found:
-        out.errors.append("Header row not found. Use the form the bot sent you "
-                          "(columns: Supplier Uz, Sum, for What, Berilishi kerak bo'lgan sana).")
+        out.errors.append("Sarlavha qatori topilmadi. Bot yuborgan shakldan foydalaning "
+                          "(ustunlar: Supplier Uz, Sum, for What, Commentariya, Berilishi kerak bo'lgan sana).")
         return out
     header, cols = found
 
@@ -159,31 +157,30 @@ def parse_submission(path: Path, book: SupplierBook) -> Result:
         line = idx + 1
         amount = parse_amount(raw_amount)
         if not typed:
-            out.errors.append(f"Row {line}: supplier is empty")
+            out.errors.append(f"{line}-qator: ta'minotchi bo'sh")
             continue
         if amount is None:
-            out.errors.append(f"Row {line} ({typed}): sum is not a number")
+            out.errors.append(f"{line}-qator ({typed}): summa son emas")
             continue
         if amount <= 0:
-            out.errors.append(f"Row {line} ({typed}): sum must be greater than 0")
+            out.errors.append(f"{line}-qator ({typed}): summa 0 dan katta bo'lishi kerak")
             continue
         m = book.lookup(typed)
         if m.name is None:
-            hint = f" Did you mean: {'; '.join(m.suggestions)}?" if m.suggestions else ""
-            out.errors.append(f"Row {line}: supplier '{typed}' is not in the supplier list.{hint}")
+            hint = f" Ehtimol, quyidagilardan biri: {'; '.join(m.suggestions)}?" if m.suggestions else ""
+            out.errors.append(f"{line}-qator: '{typed}' ta'minotchilar ro'yxatida yo'q.{hint}")
             continue
         if len(m.codes) > 1:
-            out.warnings.append(f"{m.name} has {len(m.codes)} codes in the supplier list "
-                                f"({', '.join(m.codes)}); all were written, the payment manager will pick one.")
+            out.warnings.append(f"{m.name} ro'yxatda {len(m.codes)} ta kod bilan uchraydi "
+                                f"({', '.join(m.codes)}); barchasi yozildi, to'lov menejeri bittasini tanlaydi.")
         purpose = str(cell(r, "purpose")).strip() if cell(r, "purpose") is not None else ""
-        transfer = str(cell(r, "transfer")).strip() if cell(r, "transfer") is not None else ""
-        if is_transfer(purpose):  # "Perechesleniya" typed under "for What" is still a transfer
-            purpose, transfer = "", PERECHESLENIYA
-        elif is_transfer(transfer):
-            transfer = PERECHESLENIYA
-        out.rows.append(Row(m.name, m.codes, round(amount, 2), purpose, transfer,
+        comment = str(cell(r, "comment")).strip() if cell(r, "comment") is not None else ""
+        if is_transfer(purpose):  # "Perechesleniya" typed under "for What" is moved to the comment
+            comment = f"{PERECHESLENIYA}, {comment}" if comment else PERECHESLENIYA
+            purpose = ""
+        out.rows.append(Row(m.name, m.codes, round(amount, 2), purpose, comment,
                             format_due(cell(r, "due"))))
     if len(out.errors) > MAX_ERRORS:
         more = len(out.errors) - MAX_ERRORS
-        out.errors = out.errors[:MAX_ERRORS] + [f"... and {more} more"]
+        out.errors = out.errors[:MAX_ERRORS] + [f"... va yana {more} ta"]
     return out

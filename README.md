@@ -6,12 +6,14 @@ Limits are agreed verbally between the payment manager and the category managers
 
 ## How people use it
 
+The bot speaks Uzbek only (buttons, form instructions, errors and confirmations).
+
 1. Send `/start` and tap your department: Bottom, Boys, Girls, Footwear, NewBorn or Accessories.
 2. The bot sends the Excel form. Fill in:
    - **Supplier Uz**: pick the supplier from the dropdown (names only; managers never see codes)
    - **Sum**: the amount in sum
    - **for What**: Zakup, Qarz or Avans
-   - **Perechesleniya**: choose it if the payment is a bank transfer (leave empty otherwise)
+   - **Commentariya**: whether it is a Perechesleniya, and which region (viloyat) it is from. A comment mentioning `Perechesleniya` marks a bank transfer
    - **Berilishi kerak bo'lgan sana**: the date it must be paid
 3. Send the file back. The bot looks up each supplier's **Код контрагента** and writes the rows to the department's tab. Payment managers get a Telegram message with the department and total.
 
@@ -29,8 +31,8 @@ One tab per department, with the same columns as the old "Uzb" tab:
 
 - Row 1 holds the total of Sum (`E1`), row 2 the headers, data starts on row 3.
 - Filled by the bot: Day (`2-December`), the code, the official supplier name, Sum, for What, column G, KM (the department), the due date. Columns J and K (Priority) are left empty for the payment manager.
-- **Perechesleniya:** column G says `Perechesleniya` and the department in KM gets `-Pr`, e.g. `Footwear-Pr`.
-- **Colors, copied from the old sheet** (as conditional formatting, so they also apply when someone types the value later): for What = `Zakup` is blue `#0000FF` with white text, `Оплачено` is green `#8ED873`; column G = `Perechesleniya` is yellow `#FFFF00`.
+- **Comment:** the Commentariya text goes to column G as typed. If it mentions `Perechesleniya`, the department in KM gets `-Pr`, e.g. `Footwear-Pr`.
+- **Colors, copied from the old sheet** (as conditional formatting, so they also apply when someone types the value later): for What = `Zakup` is blue `#0000FF` with white text, `Оплачено` is green `#8ED873`; a column G comment containing `Perechesleniya` is yellow `#FFFF00`.
 - Two hidden columns (M, N) hold the date key the bot needs to replace a day's rows, and who submitted.
 - A **Summary** tab shows one row per department per day: total, number of suppliers and time.
 

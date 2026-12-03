@@ -35,7 +35,7 @@ class Flow(StatesGroup):
 
 
 def money(x: float) -> str:
-    return f"{x:,.0f} sum"
+    return f"{x:,.0f} so'm"
 
 
 def dept_keyboard() -> InlineKeyboardMarkup:
@@ -54,7 +54,7 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
         now = datetime.now(cfg.timezone)
         return now.date().isoformat(), now
 
-    async def show_menu(message: Message, state: FSMContext, text: str = "Choose your department:") -> None:
+    async def show_menu(message: Message, state: FSMContext, text: str = "Bo'limingizni tanlang:") -> None:
         await state.clear()
         await message.answer(text, reply_markup=dept_keyboard())
 
@@ -75,28 +75,29 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
         await state.update_data(dept=dept)
         await call.message.answer_document(
             BufferedInputFile(build_template(book.names()), f"{dept}_payment_request.xlsx"),
-            caption=(f"{dept_title(dept)}. Fill in this form and send it back to me as a file.\n"
-                     "• Supplier Uz: pick the supplier from the dropdown\n"
-                     "• Sum: the amount\n"
-                     "• for What: Zakup, Qarz or Avans\n"
-                     "• Perechesleniya: choose it if this is paid by bank transfer\n"
-                     "• Berilishi kerak bo'lgan sana: the date it must be paid"))
+            parse_mode="HTML",
+            caption=(f"{dept_title(dept)}. Ushbu shaklni to'ldirib, menga fayl sifatida qaytaring.\n"
+                     "• <b>Supplier Uz: 1C DAGI BILAN BIR XIL NOM BO'LISHI SHART!!!</b>\n"
+                     "• Sum: summa\n"
+                     "• for What: Zakup, Qarz yoki Avans\n"
+                     "• Commentariya: perechesleniya va qaysi viloyatdan ekanligi\n"
+                     "• Berilishi kerak bo'lgan sana: kalendar bo'yicha to'lov qilinishi kerak bo'lgan sana"))
 
     @router.message(private, F.document)
     async def on_document(message: Message, bot: Bot, state: FSMContext) -> None:
         dept = (await state.get_data()).get("dept")
         if not dept:
-            await show_menu(message, state, "First choose your department:")
+            await show_menu(message, state, "Avval bo'limingizni tanlang:")
             return
         doc = message.document
         if not (doc.file_name or "").lower().endswith(".xlsx"):
-            await message.answer("Please send the Excel form as an .xlsx file.")
+            await message.answer("Iltimos, shaklni .xlsx fayl sifatida yuboring.")
             return
         if doc.file_size and doc.file_size > cfg.max_file_bytes:
-            await message.answer("File is too large.")
+            await message.answer("Fayl juda katta.")
             return
         day, now = today()
-        status = await message.answer("⏳ Checking…")
+        status = await message.answer("⏳ Tekshirilmoqda…")
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "input.xlsx"
@@ -104,15 +105,15 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
                 result = await asyncio.to_thread(parse_submission, path, book)
         except Exception:
             log.exception("Could not read file")
-            await status.edit_text("❌ Could not read the file. Is it a valid .xlsx without a password?")
+            await status.edit_text("❌ Faylni o'qib bo'lmadi. U parolsiz, to'g'ri .xlsx fayl ekanini tekshiring.")
             return
         rows = result.rows
         if result.errors:
-            await status.edit_text("❌ Nothing was uploaded. Please fix and send the file again:\n"
+            await status.edit_text("❌ Hech narsa yuklanmadi. Iltimos, tuzatib, faylni qayta yuboring:\n"
                                    + "\n".join(result.errors))
             return
         if not rows:
-            await status.edit_text("❌ The file has no suppliers. Fill in the form and send it again.")
+            await status.edit_text("❌ Faylda ta'minotchilar yo'q. Shaklni to'ldirib, qayta yuboring.")
             return
         total = round(sum(r.amount for r in rows), 2)
         user = message.from_user
@@ -121,7 +122,7 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
             await asyncio.to_thread(sheet.publish, dept, rows, who, now)
         except Exception:
             log.exception("Publishing failed")
-            await status.edit_text("❌ Could not write to Google Sheets. Nothing was saved; please try again.")
+            await status.edit_text("❌ Google Sheets'ga yozib bo'lmadi. Hech narsa saqlanmadi; iltimos, qayta urinib ko'ring.")
             return
         replaced = db.get_submission(day, dept) is not None
         db.save_submission(day, dept, total, user.id, now.isoformat(timespec="seconds"), len(rows))
@@ -133,14 +134,14 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
             summary_ok = False
         await state.clear()
         await status.edit_text(
-            f"✅ {dept_title(dept)}: {len(rows)} suppliers, total {money(total)} uploaded."
-            + (" Replaced the earlier file for today." if replaced else "")
-            + ("" if summary_ok else "\n(Summary tab could not be updated.)")
+            f"✅ {dept_title(dept)}: {len(rows)} ta ta'minotchi, jami {money(total)} yuklandi."
+            + (" Bugungi avvalgi fayl almashtirildi." if replaced else "")
+            + ("" if summary_ok else "\n(Summary varag'ini yangilab bo'lmadi.)")
             + "".join(f"\n⚠️ {w}" for w in result.warnings))
-        await message.answer("Send another department?", reply_markup=dept_keyboard())
+        await message.answer("Boshqa bo'limni ham yuborasizmi?", reply_markup=dept_keyboard())
         for pid in cfg.payment_manager_ids:
             try:
-                await bot.send_message(pid, f"📥 {dept_title(dept)} by {who}: {len(rows)} suppliers, "
+                await bot.send_message(pid, f"📥 {dept_title(dept)}, {who}: {len(rows)} ta ta'minotchi, jami "
                                             f"{money(total)}." + "".join(f"\n⚠️ {w}" for w in result.warnings))
             except Exception:
                 log.warning("Could not notify payment manager %s", pid)
@@ -148,7 +149,7 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
     @router.message(private)
     async def fallback(message: Message, state: FSMContext) -> None:
         if (await state.get_data()).get("dept"):
-            await message.answer("Please send the filled Excel file (.xlsx). To change department, send /start.")
+            await message.answer("Iltimos, to'ldirilgan Excel faylni (.xlsx) yuboring. Bo'limni almashtirish uchun /start yuboring.")
         else:
             await show_menu(message, state)
 
@@ -164,7 +165,7 @@ async def main() -> None:
     log.info("Loaded %d suppliers", len(book.names()))
     await asyncio.to_thread(sheet.ensure_tabs)
     bot = Bot(cfg.bot_token)
-    await bot.set_my_commands([BotCommand(command="start", description="Choose department")])
+    await bot.set_my_commands([BotCommand(command="start", description="Bo'limni tanlash")])
     dp = Dispatcher()
     dp.include_router(build_router(cfg, db, sheet, book))
     await dp.start_polling(bot, allowed_updates=["message", "callback_query"])
