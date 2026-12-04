@@ -24,7 +24,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import DEPARTMENTS, Config, dept_title, load_config
 from db import Database
 from excel_io import build_template, parse_submission
-from sheets import PaymentSheet
+from sheets import PaymentSheet, to_usd
 from suppliers import SupplierBook
 
 log = logging.getLogger("payment_bot")
@@ -36,6 +36,10 @@ class Flow(StatesGroup):
 
 def money(x: float) -> str:
     return f"{x:,.0f} so'm"
+
+
+def yuan(x: float) -> str:
+    return f"¥{x:,.0f}"
 
 
 def dept_keyboard() -> InlineKeyboardMarkup:
@@ -81,7 +85,9 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
                      "• Sum: summa\n"
                      "• for What: Zakup, Qarz yoki Avans\n"
                      "• Commentariya: perechesleniya va qaysi viloyatdan ekanligi\n"
-                     "• Berilishi kerak bo'lgan sana: kalendar bo'yicha to'lov qilinishi kerak bo'lgan sana"))
+                     "• Berilishi kerak bo'lgan sana: kalendar bo'yicha to'lov qilinishi kerak bo'lgan sana\n"
+                     "• <b>China</b> varag'i: Xitoy ta'minotchilari (Supplier Uz, Invoice, Yuan). "
+                     "Sana avtomatik bugungi kun bilan yoziladi."))
 
     @router.message(private, F.document)
     async def on_document(message: Message, bot: Bot, state: FSMContext) -> None:
@@ -107,42 +113,51 @@ def build_router(cfg: Config, db: Database, sheet: PaymentSheet, book: SupplierB
             log.exception("Could not read file")
             await status.edit_text("❌ Faylni o'qib bo'lmadi. U parolsiz, to'g'ri .xlsx fayl ekanini tekshiring.")
             return
-        rows = result.rows
+        rows, china = result.rows, result.china
         if result.errors:
             await status.edit_text("❌ Hech narsa yuklanmadi. Iltimos, tuzatib, faylni botga qayta yuboring:\n"
                                    + "\n".join(result.errors))
             return
-        if not rows:
+        if not rows and not china:
             await status.edit_text("❌ Faylda ta'minotchilar yo'q. Shaklni to'ldirib, botga qayta yuboring.")
             return
         total = round(sum(r.amount for r in rows), 2)
+        china_total = round(sum(r.yuan for r in china), 2)
         user = message.from_user
         who = user.full_name + (f" (@{user.username})" if user.username else "")
         try:
-            await asyncio.to_thread(sheet.publish, dept, rows, who, now)
+            rate = await asyncio.to_thread(sheet.publish, dept, rows, who, now, china)
         except Exception:
             log.exception("Publishing failed")
             await status.edit_text("❌ Google Sheets'ga yozib bo'lmadi. Hech narsa saqlanmadi; iltimos, qayta urinib ko'ring.")
             return
-        replaced = db.get_submission(day, dept) is not None
-        db.save_submission(day, dept, total, user.id, now.isoformat(timespec="seconds"), len(rows))
-        summary_ok = True
-        try:
-            await asyncio.to_thread(sheet.update_summary, day, dept, total, len(rows), now)
-        except Exception:
-            log.exception("Summary update failed")
-            summary_ok = False
+        replaced, summary_ok = False, True
+        if rows:
+            replaced = db.get_submission(day, dept) is not None
+            db.save_submission(day, dept, total, user.id, now.isoformat(timespec="seconds"), len(rows))
+            try:
+                await asyncio.to_thread(sheet.update_summary, day, dept, total, len(rows), now)
+            except Exception:
+                log.exception("Summary update failed")
+                summary_ok = False
+        parts = []
+        if rows:
+            parts.append(f"Uzb: {len(rows)} ta ta'minotchi, jami {money(total)}")
+        if china:
+            usd = round(sum(to_usd(r.yuan, rate) for r in china), 2) if rate else None
+            parts.append(f"China: {len(china)} ta ta'minotchi, jami {yuan(china_total)}"
+                         + (f" (${usd:,.0f}, kurs {rate:g})" if rate else
+                            "\n⚠️ China varag'idagi kurs (H1) noto'g'ri, USD yozilmadi."))
         await state.clear()
         await status.edit_text(
-            f"✅ {dept_title(dept)}: {len(rows)} ta ta'minotchi, jami {money(total)} yuklandi."
-            + (" Bugungi avvalgi fayl almashtirildi." if replaced else "")
+            f"✅ {dept_title(dept)} yuklandi.\n" + "\n".join(parts)
+            + ("\nBugungi avvalgi ma'lumotlar almashtirildi." if replaced else "")
             + ("" if summary_ok else "\n(Summary varag'ini yangilab bo'lmadi.)")
             + "".join(f"\n⚠️ {w}" for w in result.warnings))
         await message.answer("Boshqa bo'limni ham yuborasizmi?", reply_markup=dept_keyboard())
         for pid in cfg.payment_manager_ids:
             try:
-                await bot.send_message(pid, f"📥 {dept_title(dept)}, {who}: {len(rows)} ta ta'minotchi, jami "
-                                            f"{money(total)}." + "".join(f"\n⚠️ {w}" for w in result.warnings))
+                await bot.send_message(pid, f"📥 {dept_title(dept)}, {who}:\n" + "\n".join(parts) + "".join(f"\n⚠️ {w}" for w in result.warnings))
             except Exception:
                 log.warning("Could not notify payment manager %s", pid)
 
@@ -163,7 +178,10 @@ async def main() -> None:
     sheet = PaymentSheet(cfg.credentials_file, cfg.spreadsheet_id)
     book = SupplierBook(cfg.suppliers_file)
     log.info("Loaded %d suppliers", len(book.names()))
-    await asyncio.to_thread(sheet.ensure_tabs)
+    try:
+        await asyncio.to_thread(sheet.ensure_tabs)
+    except Exception:  # e.g. Google's per-minute quota; tabs are also made on the first upload
+        log.exception("Could not prepare the tabs now; continuing")
     bot = Bot(cfg.bot_token)
     await bot.set_my_commands([BotCommand(command="start", description="Bo'limni tanlash")])
     dp = Dispatcher()

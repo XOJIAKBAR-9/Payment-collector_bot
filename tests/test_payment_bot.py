@@ -10,8 +10,9 @@ sys.path.insert(0, str(ROOT))
 from openpyxl import Workbook, load_workbook
 
 from db import Database
-from excel_io import build_template, parse_amount, parse_submission, Row
-from sheets import COLOR_RULES, color_rule_requests, contiguous_groups, day_label, make_rows
+from excel_io import CHINA_HEADERS, ChinaRow, build_template, parse_amount, parse_submission, Row
+from sheets import (DEFAULT_RATE, parse_rate, to_usd, CHINA_COLOR_RULES, CHINA_DATE_KEY_COL, CHINA_DEPT_COL, CHINA_HEADER, COLOR_RULES,
+                    color_rule_requests, contiguous_groups, day_label, make_china_rows, make_rows)
 from suppliers import SupplierBook, normalize
 
 SUPPLIERS = [
@@ -155,8 +156,10 @@ def test_template_has_dropdown_without_codes(tmp_path, book):
     p = tmp_path / "t.xlsx"
     p.write_bytes(build_template(book))
     wb = load_workbook(p)
-    form_ws, list_ws = wb["Payment request"], wb["Suppliers"]
+    form_ws, list_ws, china_ws = wb["Uzb"], wb["Suppliers"], wb["China"]
     assert list_ws.sheet_state == "hidden"
+    assert [ws.title for ws in wb if ws.sheet_state == "visible"] == ["Uzb", "China"]
+    assert [c.value for c in china_ws[1]] == CHINA_HEADERS == ["Supplier Uz", "Invoice", "Yuan"]
     assert [c.value for c in form_ws[1]] == ["Supplier Uz", "Sum", "for What", "Commentariya",
                                              "Berilishi kerak bo'lgan sana"]
     assert len(form_ws.data_validations.dataValidation) == 3  # supplier, for What and Commentariya (Perechesleniya choice)
@@ -221,3 +224,73 @@ def test_every_real_supplier_name_finds_its_own_code():
     for n in names:
         m = real.lookup(n)
         assert m.name == n and m.codes
+
+
+def two_sheet_form(tmp_path, uzb_rows, china_rows, china_title="China"):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Uzb"
+    ws.append(["Supplier Uz", "Sum", "for What", "Commentariya", "Berilishi kerak bo'lgan sana"])
+    for r in uzb_rows:
+        ws.append(list(r))
+    ch = wb.create_sheet(china_title)
+    ch.append(["Supplier Uz", "Invoice", "Yuan"])
+    for r in china_rows:
+        ch.append(list(r))
+    p = tmp_path / "two.xlsx"
+    wb.save(p)
+    return p
+
+
+def test_china_sheet_is_read_as_typed(tmp_path, book):
+    p = two_sheet_form(tmp_path, [("Aqida kids P-11", 1000, "Zakup", "", "")],
+                       [("АНЯНГ ТОРГОВЫЙ ЦЕНТР PPH BABY B305 CUI BING", "2606-M1001-052", 5880),
+                        ("ANYANG MERSEVSI PIJAMA", "2606-M0902-015", "48 972"),
+                        (None, None, None)])
+    res = parse_submission(p, book)
+    assert res.errors == []
+    assert [r.supplier for r in res.rows] == ["Aqida kids P-11"]
+    assert res.china == [ChinaRow("АНЯНГ ТОРГОВЫЙ ЦЕНТР PPH BABY B305 CUI BING", "2606-M1001-052", 5880.0),
+                         ChinaRow("ANYANG MERSEVSI PIJAMA", "2606-M0902-015", 48972.0)]
+
+
+def test_china_only_file_and_china_errors(tmp_path, book):
+    res = parse_submission(two_sheet_form(tmp_path, [], [("X SHOES", 123, 500)], china_title="china"), book)
+    assert res.errors == [] and res.rows == [] and res.china == [ChinaRow("X SHOES", "123", 500.0)]
+    res = parse_submission(two_sheet_form(tmp_path, [], [("X SHOES", "A-1", "abc"), (None, "A-2", 10)]), book)
+    assert res.errors == ["China, 2-qator (X SHOES): yuan son emas", "China, 3-qator: ta'minotchi bo'sh"]
+
+
+def test_old_form_without_china_sheet_still_parses(tmp_path, book):
+    res = parse_submission(form(tmp_path, [("Aqida kids P-11", 1000, "Zakup", "", "")]), book)
+    assert res.errors == [] and len(res.rows) == 1 and res.china == []
+
+
+def test_china_rows_match_old_xitoy_tab():
+    now = dt.datetime(2026, 12, 3, 9, 30)
+    rows = make_china_rows("newborn", [ChinaRow("ANYANG MERSEVSI PIJAMA", "2606-M0902-015", 48972.0)], now, "Ali",
+                           rate=6.615)
+    assert CHINA_HEADER[:11] == ["Day", "Supplier Uz", "Invoice", "Yuan", "USD", "Status", "Payment Day",
+                                 "Payment day", "Sezon", "Zakupshik", "Prioritet"]
+    assert rows == [["3-December", "ANYANG MERSEVSI PIJAMA", "2606-M0902-015", 48972.0, 7403.17, "", "", "", "",
+                     "NewBorn", "", "2026-12-03", "Ali, 2026-12-03 09:30"]]
+    assert CHINA_HEADER[CHINA_DEPT_COL - 1] == "Zakupshik" and CHINA_HEADER[CHINA_DATE_KEY_COL - 1] == "Bot: date"
+
+
+def test_china_color_rules():
+    reqs = color_rule_requests(7, CHINA_COLOR_RULES)
+    invoice = reqs[0]["addConditionalFormatRule"]["rule"]
+    assert invoice["booleanRule"]["condition"] == {"type": "NOT_BLANK"}
+    assert invoice["ranges"][0]["startColumnIndex"] == 2  # column C
+    unpaid = reqs[1]["addConditionalFormatRule"]["rule"]["booleanRule"]
+    assert unpaid["condition"]["values"][0]["userEnteredValue"] == "Не оплачено"
+    assert unpaid["format"]["backgroundColor"] == {"red": 1.0, "green": 0.0, "blue": 0.0}
+
+
+def test_yuan_to_usd_matches_old_xitoy_tab():
+    # pairs from the old sheet: the default rate reproduces finance's USD figures
+    for yuan, usd in [(5880, 889), (8022, 1213), (80000, 12094), (46650, 7052), (23250, 3515)]:
+        assert round(to_usd(yuan, DEFAULT_RATE)) == usd
+    assert to_usd(1000, None) == ""  # no usable rate: USD stays blank
+    assert parse_rate(7.1) == 7.1 and parse_rate("6,615") == 6.615
+    assert parse_rate("") is None and parse_rate(0) is None and parse_rate("abc") is None

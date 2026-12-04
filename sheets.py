@@ -3,6 +3,9 @@
 Each department tab has the same columns as the finance team's old "Uzb" tab:
 row 1 = totals, row 2 = headers, data from row 3. Two extra columns (M, N) are hidden;
 the bot uses them to find and replace a department's rows when a day's file is sent again.
+
+Chinese suppliers from every department go to one "China" tab laid out like the old "Xitoy" tab;
+its Zakupshik column holds the department, and hidden columns L:M play the same role.
 """
 from __future__ import annotations
 
@@ -13,7 +16,7 @@ import gspread
 from google.oauth2.service_account import Credentials
 
 from config import DEPARTMENTS, dept_title
-from excel_io import TRANSFER_KEYS, Row, is_transfer
+from excel_io import TRANSFER_KEYS, ChinaRow, Row, is_transfer, parse_amount
 
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
 SUMMARY = "Summary"
@@ -26,6 +29,18 @@ HEADER = ["", "Day", "Код контрагента", "Supplier Uz", "Sum", "for
 SUMMARY_HEADER = ["Date", "Department", "Total (sum)", "Suppliers", "Submitted at"]
 DATE_KEY_COL = 13  # M
 
+CHINA = "China"
+# Same as the old "Xitoy" tab. USD, Status, the payment days, Sezon and Prioritet are for finance.
+CHINA_HEADER = ["Day", "Supplier Uz", "Invoice", "Yuan", "USD", "Status", "Payment Day", "Payment day",
+                "Sezon", "Zakupshik", "Prioritet", "Bot: date", "Bot: submitted by"]
+CHINA_DEPT_COL = 10  # J, Zakupshik
+CHINA_DATE_KEY_COL = 12  # L
+# Exchange rate (yuan per 1 USD) kept in the China tab so finance can change it. The bot reads it
+# at each upload and writes USD as a fixed number, so changing the rate never alters earlier rows.
+RATE_LABEL_CELL, RATE_CELL = "G1", "H1"
+RATE_LABEL = "Kurs: 1$ = ¥"
+DEFAULT_RATE = 6.615  # the rate behind the old Xitoy tab (¥5,880 -> $889)
+
 # Cell colors copied from the finance sheet: (column index, condition, text, background, text color).
 # They are conditional formatting rules, so a cell the payment manager edits later recolors too.
 COLOR_RULES = [
@@ -37,21 +52,29 @@ COLOR_RULES = [
 ]
 
 
+CHINA_COLOR_RULES = [
+    (2, "NOT_BLANK", None, "B7E1CD", None),              # Invoice: green, as in the old sheet
+    (5, "TEXT_EQ", "Не оплачено", "FF0000", "FFFFFF"),   # Status unpaid: red, white text
+    (5, "TEXT_EQ", "Оплачено", "8ED873", None),          # Status paid: green
+]
+
+
 def _rgb(hex_color: str) -> dict:
     return {"red": int(hex_color[0:2], 16) / 255, "green": int(hex_color[2:4], 16) / 255,
             "blue": int(hex_color[4:6], 16) / 255}
 
 
-def color_rule_requests(sheet_id: int) -> list[dict]:
+def color_rule_requests(sheet_id: int, rules: list[tuple] = COLOR_RULES) -> list[dict]:
     requests = []
-    for i, (col, cond, text, bg, fg) in enumerate(COLOR_RULES):
+    for i, (col, cond, text, bg, fg) in enumerate(rules):
         fmt = {"backgroundColor": _rgb(bg)}
         if fg:
             fmt["textFormat"] = {"foregroundColor": _rgb(fg)}
         requests.append({"addConditionalFormatRule": {"index": i, "rule": {
             "ranges": [{"sheetId": sheet_id, "startRowIndex": 2, "startColumnIndex": col,
                         "endColumnIndex": col + 1}],
-            "booleanRule": {"condition": {"type": cond, "values": [{"userEnteredValue": text}]},
+            "booleanRule": {"condition": {"type": cond, **({"values": [{"userEnteredValue": text}]}
+                                                           if text is not None else {})},
                             "format": fmt}}}})
     return requests
 
@@ -78,6 +101,24 @@ def make_rows(dept: str, rows: list[Row], now: datetime, who: str) -> list[list]
     return [["", label, " / ".join(r.codes), r.supplier, r.amount, r.purpose, r.comment,
              dept_title(dept) + ("-Pr" if is_transfer(r.comment) else ""),
              r.due, "", "", "", iso, stamp] for r in rows]
+
+
+def to_usd(yuan: float, rate: float | None) -> float | str:
+    """Yuan -> USD at `rate` yuan per dollar; blank when there is no usable rate."""
+    return round(yuan / rate, 2) if rate else ""
+
+
+def parse_rate(value) -> float | None:
+    rate = parse_amount(value)
+    return rate if rate and rate > 0 else None
+
+
+def make_china_rows(dept: str, rows: list[ChinaRow], now: datetime, who: str,
+                    rate: float | None = None) -> list[list]:
+    iso, label = now.date().isoformat(), day_label(now)
+    stamp = f"{who}, {now:%Y-%m-%d %H:%M}"
+    return [[label, r.supplier, r.invoice, r.yuan, to_usd(r.yuan, rate), "", "", "", "", dept_title(dept), "",
+             iso, stamp] for r in rows]
 
 
 def _trim(values: list[str]) -> list[str]:
@@ -113,20 +154,20 @@ class PaymentSheet:
                 return w
         return None
 
-    def _ensure_colors(self, sp, ws) -> None:
+    def _ensure_colors(self, sp, ws, rules: list[tuple] = COLOR_RULES) -> None:
         if ws.id in self._colored:
             return
         meta = sp.fetch_sheet_metadata(
             params={"fields": "sheets(properties.sheetId,conditionalFormats)"})
         tab = next(s for s in meta["sheets"] if s["properties"]["sheetId"] == ws.id)
         have = [(cf["ranges"][0].get("startColumnIndex"), cf["booleanRule"]["condition"]["type"],
-                 cf["booleanRule"]["condition"]["values"][0]["userEnteredValue"])
+                 (cf["booleanRule"]["condition"].get("values") or [{}])[0].get("userEnteredValue"))
                 for cf in tab.get("conditionalFormats", []) if "booleanRule" in cf]
-        want = [(col, cond, text) for col, cond, text, _, _ in COLOR_RULES]
+        want = [(col, cond, text) for col, cond, text, _, _ in rules]
         if have != want:  # missing, or left by an older version of the bot: replace them all
             drop = [{"deleteConditionalFormatRule": {"sheetId": ws.id, "index": i}}
                     for i in reversed(range(len(tab.get("conditionalFormats", []))))]
-            sp.batch_update({"requests": drop + color_rule_requests(ws.id)})
+            sp.batch_update({"requests": drop + color_rule_requests(ws.id, rules)})
         self._colored.add(ws.id)
 
     def _dept_tab(self, sp, dept: str):
@@ -160,6 +201,47 @@ class PaymentSheet:
         ws.update_title(new_title)
         return self._dept_tab_layout(sp, dept)
 
+    def _init_china_layout(self, ws) -> None:
+        ws.update(range_name="D1", values=[["=SUBTOTAL(109,D3:D)", "=SUBTOTAL(109,E3:E)"]],
+                  value_input_option=USER)
+        ws.update(range_name="A2", values=[CHINA_HEADER], value_input_option=RAW)
+        ws.freeze(rows=2)
+        ws.format("A1:M2", {"textFormat": {"bold": True}})
+        ws.format("A3:A", {"textFormat": {"bold": True}})
+        ws.format("E2", {"backgroundColor": _rgb("FFFF00")})
+        ws.format("C3:C", {"numberFormat": {"type": "TEXT"}})
+        ws.format("D1:D", {"numberFormat": {"type": "CURRENCY", "pattern": "[$¥]#,##0"}})
+        ws.format("E1:E", {"numberFormat": {"type": "CURRENCY", "pattern": "[$$]#,##0"}})
+        ws.hide_columns(CHINA_DATE_KEY_COL - 1, CHINA_DATE_KEY_COL + 1)  # L:M
+
+    def _china_tab(self, sp):
+        ws = self._find(sp, CHINA)
+        if ws is None:
+            ws = sp.add_worksheet(title=CHINA, rows=1000, cols=len(CHINA_HEADER))
+            self._init_china_layout(ws)
+        elif _trim(ws.row_values(2)) != _trim(CHINA_HEADER):
+            if sum(1 for r in ws.get_all_values() if any(r)) > 1:
+                raise RuntimeError(f"'{ws.title}' tab has data in another layout; rename it so the bot can make its own")
+            ws.clear()
+            if ws.col_count < len(CHINA_HEADER):
+                ws.add_cols(len(CHINA_HEADER) - ws.col_count)
+            self._init_china_layout(ws)
+        self._ensure_colors(sp, ws, CHINA_COLOR_RULES)
+        return ws
+
+    @staticmethod
+    def _china_rate(ws) -> float | None:
+        """The rate in H1; set up with the default the first time."""
+        got = ws.get(f"{RATE_LABEL_CELL}:{RATE_CELL}", value_render_option="UNFORMATTED_VALUE")
+        cells = (list(got[0]) if got else []) + [None, None]
+        label, value = cells[0], cells[1]
+        if label != RATE_LABEL:
+            ws.update(range_name=RATE_LABEL_CELL, values=[[RATE_LABEL, DEFAULT_RATE]], value_input_option=RAW)
+            ws.format(f"{RATE_LABEL_CELL}:{RATE_CELL}", {"textFormat": {"bold": True},
+                                                       "backgroundColor": _rgb("FFFF00")})
+            return DEFAULT_RATE
+        return parse_rate(value)
+
     def _summary_tab(self, sp):
         ws = self._find(sp, SUMMARY)
         if ws is not None:
@@ -173,25 +255,52 @@ class PaymentSheet:
         return ws
 
     # ---- writing ----
-    def _delete_day(self, ws, iso: str) -> None:
-        col = ws.col_values(DATE_KEY_COL)
-        todo = [i + 1 for i, v in enumerate(col) if i >= 2 and v == iso]
+    @staticmethod
+    def _delete_day(ws, iso: str, key_col: int = DATE_KEY_COL, dept_col: int | None = None,
+                    dept: str | None = None) -> None:
+        keys = ws.col_values(key_col)
+        depts = ws.col_values(dept_col) if dept_col else []
+        todo = [i + 1 for i, v in enumerate(keys) if i >= 2 and v == iso
+                and (dept_col is None or (depts[i] if i < len(depts) else "") == dept)]
         for start, end in reversed(contiguous_groups(todo)):
             ws.delete_rows(start, end)
 
-    def publish(self, dept: str, rows: list[Row], who: str, now: datetime) -> None:
-        """Replace the department's rows for today's date with `rows`."""
-        values = make_rows(dept, rows, now, who)
+    @staticmethod
+    def _append(ws, values: list[list], name_col: int) -> tuple[int, int]:
+        first = max(len(ws.col_values(name_col)) + 1, 3)  # next free row under the Supplier column
+        last = first + len(values) - 1
+        if last > ws.row_count:
+            ws.add_rows(last - ws.row_count + 100)
+        ws.update(range_name=f"A{first}", values=values, value_input_option=RAW)
+        return first, last
+
+    def publish(self, dept: str, rows: list[Row], who: str, now: datetime,
+                china: list[ChinaRow] | None = None) -> float | None:
+        """Replace the department's rows for today with this file's rows.
+
+        Each part is replaced only when the file has rows for it, so a file with only Chinese
+        suppliers leaves today's Uzbek rows alone, and the other way round.
+        Returns the yuan-per-dollar rate used for the China rows (None: no usable rate, USD left blank).
+        """
+        iso = now.date().isoformat()
+        rate = None
         with self._lock:
             sp = self._client.open_by_key(self._spreadsheet_id)
-            ws = self._dept_tab(sp, dept)
-            self._delete_day(ws, now.date().isoformat())
-            first = len(ws.col_values(4)) + 1  # next free row under the Supplier column
-            first = max(first, 3)
-            last = first + len(values) - 1
-            if last > ws.row_count:
-                ws.add_rows(last - ws.row_count + 100)
-            ws.update(range_name=f"A{first}", values=values, value_input_option=RAW)
+            if rows:
+                ws = self._dept_tab(sp, dept)
+                self._delete_day(ws, iso)
+                self._append(ws, make_rows(dept, rows, now, who), 4)
+            if china:
+                ws = self._china_tab(sp)
+                rate = self._china_rate(ws)
+                self._delete_day(ws, iso, CHINA_DATE_KEY_COL, CHINA_DEPT_COL, dept_title(dept))
+                first, last = self._append(ws, make_china_rows(dept, china, now, who, rate), 2)
+                ws.batch_format([  # keep ¥ and $ on the new rows even if someone reformatted the column
+                    {"range": f"D{first}:D{last}",
+                     "format": {"numberFormat": {"type": "CURRENCY", "pattern": "[$¥]#,##0"}}},
+                    {"range": f"E{first}:E{last}",
+                     "format": {"numberFormat": {"type": "CURRENCY", "pattern": "[$$]#,##0"}}}])
+        return rate
 
     def update_summary(self, day: str, department: str, total: float, suppliers: int, now: datetime) -> None:
         row = [day, dept_title(department), total, suppliers, f"{now:%Y-%m-%d %H:%M}"]
@@ -210,4 +319,5 @@ class PaymentSheet:
             sp = self._client.open_by_key(self._spreadsheet_id)
             for d in DEPARTMENTS:
                 self._dept_tab(sp, d)
+            self._china_rate(self._china_tab(sp))
             self._summary_tab(sp)

@@ -17,6 +17,13 @@ from suppliers import SupplierBook
 
 # Headers use the same words as the finance sheet.
 FORM_HEADERS = ["Supplier Uz", "Sum", "for What", "Commentariya", "Berilishi kerak bo'lgan sana"]
+UZB_SHEET = "Uzb"
+# Chinese suppliers go on their own sheet, like the finance sheet's "Xitoy" tab. They are not in the
+# 1C list, so the name is free text. The day is not asked: the bot writes the upload date.
+CHINA_SHEET = "China"
+CHINA_HEADERS = ["Supplier Uz", "Invoice", "Yuan"]
+INVOICE_KEYS = ("invoice", "инвойс", "invoys", "schet", "счет", "счёт")
+YUAN_KEYS = ("yuan", "юан", "cny", "rmb", "¥")
 PURPOSES = ["Zakup", "Qarz", "Avans"]
 PERECHESLENIYA = "Perechesleniya"  # in the comment: yellow cell, and the department gets "-Pr" in KM
 FORM_ROWS = 200
@@ -41,8 +48,16 @@ class Row:
 
 
 @dataclass
+class ChinaRow:
+    supplier: str  # as typed: Chinese suppliers are not in the 1C list
+    invoice: str
+    yuan: float
+
+
+@dataclass
 class Result:
     rows: list[Row] = field(default_factory=list)
+    china: list[ChinaRow] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -93,13 +108,24 @@ def build_template(book: SupplierBook) -> bytes:
     """The form. Supplier names (never codes) are offered as a dropdown from a hidden sheet."""
     wb = Workbook()
     ws = wb.active
-    ws.title = "Payment request"
+    ws.title = UZB_SHEET
     ws.append(FORM_HEADERS)
     for cell in ws[1]:
         cell.font = Font(bold=True)
     for col, width in zip("ABCDE", (60, 18, 14, 28, 30)):
         ws.column_dimensions[col].width = width
     ws.freeze_panes = "A2"
+
+    china = wb.create_sheet(CHINA_SHEET)
+    china.append(CHINA_HEADERS)
+    for cell in china[1]:
+        cell.font = Font(bold=True)
+    for col, width in zip("ABC", (60, 22, 16)):
+        china.column_dimensions[col].width = width
+    china.freeze_panes = "A2"
+    for r in range(2, FORM_ROWS + 2):
+        china[f"B{r}"].number_format = "@"  # invoices like 2606-M1001-052 stay text
+        china[f"C{r}"].number_format = '"¥"#,##0'
 
     names = book.names()
     index = book.search_index()
@@ -154,21 +180,80 @@ def _find_columns(rows: list[tuple]) -> tuple[int, dict[str, int | None]] | None
     return None
 
 
-def parse_submission(path: Path, book: SupplierBook) -> Result:
-    """Check the form and look every supplier up. Any error means nothing may be uploaded."""
+def _read_sheets(path: Path) -> list[tuple[str, list[tuple]]]:
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
-        ws = next((w for w in wb.worksheets if w.sheet_state == "visible"), wb.worksheets[0])
-        all_rows = [tuple(r) for r in ws.iter_rows(values_only=True)]
+        return [(ws.title, [tuple(r) for r in ws.iter_rows(values_only=True)])
+                for ws in wb.worksheets if ws.sheet_state == "visible"]
     finally:
         wb.close()
+
+
+def _text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    return str(value).strip()
+
+
+def _parse_china(rows: list[tuple], out: Result) -> None:
+    header = cols = None
+    for i, row in enumerate(rows[:15]):
+        cells = [_text(c).lower() for c in row]
+
+        def find(keys):
+            return next((j for j, c in enumerate(cells) if c and any(k in c for k in keys)), None)
+
+        s_, y = find(SUPPLIER_KEYS), find(YUAN_KEYS)
+        if s_ is not None and y is not None and s_ != y:
+            header, cols = i, {"supplier": s_, "invoice": find(INVOICE_KEYS), "yuan": y}
+            break
+    if cols is None:
+        return
+
+    def cell(r, key):
+        j = cols[key]
+        return r[j] if j is not None and j < len(r) else None
+
+    for idx in range(header + 1, len(rows)):
+        r = rows[idx]
+        supplier, invoice, raw = _text(cell(r, "supplier")), _text(cell(r, "invoice")), cell(r, "yuan")
+        if not supplier and not invoice and _text(raw) == "":
+            continue
+        line = f"China, {idx + 1}-qator"
+        if not supplier:
+            out.errors.append(f"{line}: ta'minotchi bo'sh")
+            continue
+        yuan = parse_amount(raw)
+        if yuan is None:
+            out.errors.append(f"{line} ({supplier}): yuan son emas")
+            continue
+        if yuan <= 0:
+            out.errors.append(f"{line} ({supplier}): yuan 0 dan katta bo'lishi kerak")
+            continue
+        out.china.append(ChinaRow(supplier, invoice, round(yuan, 2)))
+
+
+def parse_submission(path: Path, book: SupplierBook) -> Result:
+    """Check the form and look every supplier up. Any error means nothing may be uploaded.
+
+    The Uzbek part is the first visible sheet that is not "China"; the China sheet is optional.
+    """
+    sheets = _read_sheets(path)
+    china = next((rows for title, rows in sheets if title.strip().casefold() == CHINA_SHEET.casefold()), None)
+    uzb = next((rows for title, rows in sheets if title.strip().casefold() != CHINA_SHEET.casefold()), [])
     out = Result()
-    found = _find_columns(all_rows)
+    if china is not None:
+        _parse_china(china, out)
+    found = _find_columns(uzb)
     if not found:
-        out.errors.append("Sarlavha qatori topilmadi. Bot yuborgan shakldan foydalaning "
-                          "(ustunlar: Supplier Uz, Sum, for What, Commentariya, Berilishi kerak bo'lgan sana).")
+        if china is None:
+            out.errors.append("Sarlavha qatori topilmadi. Bot yuborgan shakldan foydalaning "
+                              "(ustunlar: Supplier Uz, Sum, for What, Commentariya, Berilishi kerak bo'lgan sana).")
         return out
     header, cols = found
+    all_rows = uzb
 
     def cell(r, key):
         j = cols[key]
