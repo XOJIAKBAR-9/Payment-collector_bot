@@ -12,7 +12,7 @@ from openpyxl import Workbook, load_workbook
 from db import Database
 from excel_io import CHINA_HEADERS, ChinaRow, build_template, parse_amount, parse_submission, Row
 from sheets import (DEFAULT_RATE, parse_rate, to_usd, CHINA_COLOR_RULES, CHINA_DATE_KEY_COL, CHINA_DEPT_COL, CHINA_HEADER, COLOR_RULES,
-                    color_rule_requests, contiguous_groups, day_label, make_china_rows, make_rows)
+                    color_rule_requests, contiguous_groups, day_label, make_china_rows, make_rows, old_rows)
 from suppliers import SupplierBook, normalize
 
 SUPPLIERS = [
@@ -294,3 +294,9 @@ def test_yuan_to_usd_matches_old_xitoy_tab():
     assert to_usd(1000, None) == ""  # no usable rate: USD stays blank
     assert parse_rate(7.1) == 7.1 and parse_rate("6,615") == 6.615
     assert parse_rate("") is None and parse_rate(0) is None and parse_rate("abc") is None
+
+
+def test_old_rows_are_every_earlier_day_but_not_hand_typed_rows():
+    keys = ["", "Bot: date", "2026-12-03", "2026-12-03", "2026-12-04", "", "2026-11-14", "2026-12-04"]
+    assert old_rows(keys, "2026-12-04") == [3, 4, 7]  # rows 6 (no key: typed by hand) and today's stay
+    assert old_rows(keys[:2], "2026-12-04") == []

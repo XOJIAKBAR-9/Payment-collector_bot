@@ -20,7 +20,9 @@ The bot speaks Uzbek only (buttons, form instructions, errors and confirmations)
 
 If a supplier is not in the supplier list (or a sum is not a number), nothing is uploaded and the bot lists the rows to fix, suggesting the closest names. The bot never guesses: "G-83" is not accepted for "G-38".
 
-Sending a new file for the same department on the same day **replaces** its earlier rows for that day. Other days are never touched.
+Sending a new file for the same department on the same day **replaces** its earlier rows for that day.
+
+**Each day starts clean:** the first upload of a new day (from any department) deletes all rows from earlier days in the six department tabs and the China tab, paid or not, so the sheet only shows today's requests. Rows typed in by hand (without the bot's hidden date) and the Summary tab are kept. Google Sheets' version history (File → Version history) still has earlier days if one is needed.
 
 ## Google Sheet layout
 

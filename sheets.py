@@ -121,6 +121,11 @@ def make_china_rows(dept: str, rows: list[ChinaRow], now: datetime, who: str,
              iso, stamp] for r in rows]
 
 
+def old_rows(keys: list[str], iso: str) -> list[int]:
+    """Sheet row numbers (1-based, data from row 3) whose date key is a day other than `iso`."""
+    return [i + 1 for i, k in enumerate(keys) if i >= 2 and k.strip() and k.strip() != iso]
+
+
 def _trim(values: list[str]) -> list[str]:
     values = list(values)
     while values and values[-1] == "":
@@ -135,6 +140,7 @@ class PaymentSheet:
         self._spreadsheet_id = spreadsheet_id
         self._lock = threading.Lock()
         self._colored: set[int] = set()  # tabs already checked for color rules
+        self._cleared_day: str | None = None  # the day earlier rows were last cleared for
 
     # ---- tabs ----
     def _init_dept_layout(self, ws) -> None:
@@ -265,6 +271,28 @@ class PaymentSheet:
         for start, end in reversed(contiguous_groups(todo)):
             ws.delete_rows(start, end)
 
+    def _clear_old_days(self, sp, iso: str) -> None:
+        """Delete every row from an earlier day in the department tabs and the China tab.
+
+        Runs on the first upload of each day (from any department), so the sheet only ever shows
+        today's requests. Rows without the bot's date key (typed in by hand) are kept.
+        """
+        if self._cleared_day == iso:
+            return
+        tabs = {w.title.casefold(): w for w in sp.worksheets()}
+        targets = [(tabs.get(dept_title(d).casefold()), DATE_KEY_COL, HEADER) for d in DEPARTMENTS]
+        targets.append((tabs.get(CHINA.casefold()), CHINA_DATE_KEY_COL, CHINA_HEADER))
+        for ws, key_col, header in targets:
+            if ws is None:
+                continue
+            values = ws.get_all_values()
+            if len(values) < 2 or _trim(values[1]) != _trim(header):
+                continue  # not a tab in the bot's layout: never touch it
+            keys = [r[key_col - 1] if len(r) >= key_col else "" for r in values]
+            for start, end in reversed(contiguous_groups(old_rows(keys, iso))):
+                ws.delete_rows(start, end)
+        self._cleared_day = iso
+
     @staticmethod
     def _append(ws, values: list[list], name_col: int) -> tuple[int, int]:
         first = max(len(ws.col_values(name_col)) + 1, 3)  # next free row under the Supplier column
@@ -286,6 +314,7 @@ class PaymentSheet:
         rate = None
         with self._lock:
             sp = self._client.open_by_key(self._spreadsheet_id)
+            self._clear_old_days(sp, iso)
             if rows:
                 ws = self._dept_tab(sp, dept)
                 self._delete_day(ws, iso)
